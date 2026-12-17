@@ -1,0 +1,180 @@
+diff --git a/source/common/cudata.cpp b/source/common/cudata.cpp
+index 3deafea1c..ffd946a25 100644
+--- a/source/common/cudata.cpp
++++ b/source/common/cudata.cpp
+@@ -301,7 +301,8 @@ void CUData::initCTU(const Frame& frame, uint32_t cuAddr, int qp, uint32_t first
+     m_partSet(m_log2CUSize,   (uint8_t)m_slice->m_param->maxLog2CUSize);
+     m_partSet(m_lumaIntraDir, (uint8_t)ALL_IDX);
+     m_partSet(m_chromaIntraDir, (uint8_t)ALL_IDX);
+-    m_partSet(m_tqBypass,     (uint8_t)frame.m_encData->m_param->bLossless);
++    m_partSet(m_tqBypass,     (uint8_t)(frame.m_encData->m_param->bLossless ||
++                              (frame.m_encData->m_param->bLosslessIDR && m_slice->m_sliceType == I_SLICE)));
+     if (m_slice->m_sliceType != I_SLICE)
+     {
+         m_partSet((uint8_t*)m_refIdx[0], (uint8_t)REF_NOT_VALID);
+@@ -360,7 +361,8 @@ void CUData::initSubCU(const CUData& ctu, const CUGeom& cuGeom, int qp)
+     m_partSet(m_log2CUSize,   (uint8_t)cuGeom.log2CUSize);
+     m_partSet(m_lumaIntraDir, (uint8_t)ALL_IDX);
+     m_partSet(m_chromaIntraDir, (uint8_t)ALL_IDX);
+-    m_partSet(m_tqBypass,     (uint8_t)m_encData->m_param->bLossless);
++    m_partSet(m_tqBypass,     (uint8_t)(m_encData->m_param->bLossless ||
++                              (m_encData->m_param->bLosslessIDR && m_slice->m_sliceType == I_SLICE)));
+     m_partSet((uint8_t*)m_refIdx[0], (uint8_t)REF_NOT_VALID);
+     m_partSet((uint8_t*)m_refIdx[1], (uint8_t)REF_NOT_VALID);
+     m_partSet(m_cuDepth,      (uint8_t)cuGeom.depth);
+diff --git a/source/common/param.cpp b/source/common/param.cpp
+index c09214d37..2583556f4 100755
+--- a/source/common/param.cpp
++++ b/source/common/param.cpp
+@@ -286,6 +286,7 @@ void x265_param_default(x265_param* param)
+     param->bIntraInBFrames = 1;
+     param->bLossless = 0;
+     param->bCULossless = 0;
++    param->bLosslessIDR = 0;
+     param->bEnableTemporalSubLayers = 0;
+     param->bEnableRdRefine = 0;
+     param->bMultiPassOptRPS = 0;
+@@ -1061,6 +1062,7 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
+     OPT("strong-intra-smoothing") p->bEnableStrongIntraSmoothing = atobool(value);
+     OPT("lossless") p->bLossless = atobool(value);
+     OPT("cu-lossless") p->bCULossless = atobool(value);
++    OPT("lossless-idr") p->bLosslessIDR = atobool(value);
+     OPT2("constrained-intra", "cip") p->bEnableConstrainedIntra = atobool(value);
+     OPT("fast-intra") p->bEnableFastIntra = atobool(value);
+     OPT("open-gop") p->bOpenGOP = atobool(value);
+@@ -2137,6 +2139,8 @@ void x265_print_params(x265_param* param)
+         x265_log(param, X265_LOG_INFO, "AQ: mode / str / qg-size / cu-tree  : %d / %0.1f / %d / %d\n", param->rc.aqMode,
+                  param->rc.aqStrength, param->rc.qgSize, param->rc.cuTree);
+ 
++    if (param->bLosslessIDR && !param->bLossless)
++        x265_log(param, X265_LOG_INFO, "Lossless I slices (TQ bypass)       : enabled\n");
+     if (param->bLossless)
+         x265_log(param, X265_LOG_INFO, "Rate Control                        : Lossless\n");
+     else switch (param->rc.rateControlMode)
+@@ -2184,6 +2188,7 @@ void x265_print_params(x265_param* param)
+     TOOLOPT(!param->bEnableTSkipFast && param->bEnableTransformSkip, "tskip");
+     TOOLVAL(param->limitTU , "limit-tu=%d");
+     TOOLOPT(param->bCULossless, "cu-lossless");
++    TOOLOPT(param->bLosslessIDR, "lossless-idr");
+     TOOLOPT(param->bEnableSignHiding, "signhide");
+     TOOLOPT(param->bEnableTemporalMvp, "tmvp");
+     TOOLOPT(param->bEnableConstrainedIntra, "cip");
+@@ -2360,6 +2365,7 @@ char *x265_param2string(x265_param* p, int padx, int pady)
+     s += snprintf(s, bufSize - (s - buf), " psy-rdoq=%.2f", p->psyRdoq);
+     BOOL(p->bEnableRdRefine, "rd-refine");
+     BOOL(p->bLossless, "lossless");
++    BOOL(p->bLosslessIDR, "lossless-idr");
+     s += snprintf(s, bufSize - (s - buf), " cbqpoffs=%d", p->cbQpOffset);
+     s += snprintf(s, bufSize - (s - buf), " crqpoffs=%d", p->crQpOffset);
+     s += snprintf(s, bufSize - (s - buf), " rc=%s", p->rc.rateControlMode == X265_RC_ABR ? (
+@@ -2838,6 +2844,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
+     if (strlen(src->analysisReuseFileName)) snprintf(dst->analysisReuseFileName, X265_MAX_STRING_SIZE, "%s", src->analysisReuseFileName);
+     else dst->analysisReuseFileName[0] = 0;
+     dst->bLossless = src->bLossless;
++    dst->bLosslessIDR = src->bLosslessIDR;
+     dst->cbQpOffset = src->cbQpOffset;
+     dst->crQpOffset = src->crQpOffset;
+     dst->preferredTransferCharacteristics = src->preferredTransferCharacteristics;
+diff --git a/source/encoder/dpb.cpp b/source/encoder/dpb.cpp
+index c364ef39a..2e001abb0 100644
+--- a/source/encoder/dpb.cpp
++++ b/source/encoder/dpb.cpp
+@@ -362,7 +362,10 @@ void DPB::prepareEncode(Frame *newFrame)
+ #endif
+ 
+     // Disable Loopfilter in bound area, because we will do slice-parallelism in future
+-    slice->m_sLFaseFlag = (newFrame->m_param->maxSlices > 1) ? false : ((SLFASE_CONSTANT & (1 << (pocCurr % 31))) > 0);
++    // Stock x265 toggles this flag pseudo-randomly with the frame index (SLFASE_CONSTANT & (1 << (pocCurr % 31))).
++    // With one slice per picture it has no effect on decoding, but it makes an IDR access unit depend on the
++    // frame's position in the stream; the hybrid codec regenerates IDRs from a single frame, so keep it constant.
++    slice->m_sLFaseFlag = (newFrame->m_param->maxSlices > 1) ? false : true;
+ 
+     /* Increment reference count of all motion-referenced frames to prevent them
+      * from being recycled. These counts are decremented at the end of
+diff --git a/source/encoder/encoder.cpp b/source/encoder/encoder.cpp
+index b20a0b12a..80e3392a0 100644
+--- a/source/encoder/encoder.cpp
++++ b/source/encoder/encoder.cpp
+@@ -3760,7 +3760,7 @@ void Encoder::initPPS(PPS *pps)
+     pps->bConstrainedIntraPred = m_param->bEnableConstrainedIntra;
+     pps->bUseWeightPred = m_param->bEnableWeightedPred;
+     pps->bUseWeightedBiPred = m_param->bEnableWeightedBiPred;
+-    pps->bTransquantBypassEnabled = m_param->bCULossless || m_param->bLossless;
++    pps->bTransquantBypassEnabled = m_param->bCULossless || m_param->bLossless || m_param->bLosslessIDR;
+     pps->bTransformSkipEnabled = m_param->bEnableTransformSkip;
+     pps->bSignHideEnabled = m_param->bEnableSignHiding;
+ 
+diff --git a/source/encoder/level.cpp b/source/encoder/level.cpp
+index 5f3c4bc22..1034e4565 100644
+--- a/source/encoder/level.cpp
++++ b/source/encoder/level.cpp
+@@ -67,7 +67,8 @@ LevelSpec levels[] =
+ /* determine minimum decoder level required to decode the described video */
+ void determineLevel(const x265_param &param, VPS& vps)
+ {
+-    vps.ptl.onePictureOnlyConstraintFlag = param.totalFrames == 1;
++    /* A lossless-IDR regenerated by a subscriber from a 1-frame encode must carry the same profile as the stream */
++    vps.ptl.onePictureOnlyConstraintFlag = param.totalFrames == 1 && !param.bLosslessIDR;
+     vps.ptl.intraConstraintFlag = param.keyframeMax <= 1 || vps.ptl.onePictureOnlyConstraintFlag;
+     vps.ptl.bitDepthConstraint = param.internalBitDepth;
+     vps.ptl.chromaFormatConstraint = param.internalCsp;
+diff --git a/source/encoder/ratecontrol.cpp b/source/encoder/ratecontrol.cpp
+index d8f7327a0..b217a46a9 100644
+--- a/source/encoder/ratecontrol.cpp
++++ b/source/encoder/ratecontrol.cpp
+@@ -1640,6 +1640,12 @@ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encode
+         m_leadingNoBSatd = m_currentSatd;
+     }
+     rce->leadingNoBSatd = m_leadingNoBSatd;
++    if (m_param->bLosslessIDR && !m_param->bLossless && m_sliceType == I_SLICE)
++    {
++        /* Lossless I slice: the QP only steers mode decision; QP 4 gives the best lambdas (as --lossless) */
++        m_qp = 4;
++        rce->qpaRc = curEncData.m_avgQpRc = curEncData.m_avgQpAq = m_qp;
++    }
+     if (curFrame->m_forceqp)
+     {
+         m_qp = (int32_t)(curFrame->m_forceqp + 0.5) - 1;
+diff --git a/source/x265.h b/source/x265.h
+index 3c5d3e3b6..66bd8c1f2 100644
+--- a/source/x265.h
++++ b/source/x265.h
+@@ -2370,6 +2370,13 @@ typedef struct x265_param
+ 
+     /*tune*/
+     const char* tune;
++
++    /* Lossless I slices only: force transquant bypass on every CU of I/IDR
++     * slices while P/B slices stay lossy. Sets transquant_bypass_enabled_flag
++     * in the PPS. I slices are coded at QP 4 for mode decision (as --lossless).
++     * Intended for CQP; with ABR/CRF the rate model sees the lossless I bits.
++     * Default disabled. */
++    int       bLosslessIDR;
+ } x265_param;
+ 
+ /* x265_param_alloc:
+diff --git a/source/x265cli.cpp b/source/x265cli.cpp
+index 9ec74c83a..68faf945d 100755
+--- a/source/x265cli.cpp
++++ b/source/x265cli.cpp
+@@ -216,6 +216,7 @@ namespace X265_NS {
+         H1("-q/--qp <integer>                QP for P slices in CQP mode (implied). --ipratio and --pbration determine other slice QPs\n");
+         H0("   --crf <float>                 Quality-based VBR (0-51). Default %.1f\n", param->rc.rfConstant);
+         H1("   --[no-]lossless               Enable lossless: bypass transform, quant and loop filters globally. Default %s\n", OPT(param->bLossless));
++        H1("   --[no-]lossless-idr           Lossless (transquant bypass) I slices only; P/B slices stay lossy. Default %s\n", OPT(param->bLosslessIDR));
+         H1("   --crf-max <float>             With CRF+VBV, limit RF to this value. Default %f\n", param->rc.rfConstantMax);
+         H1("                                 May cause VBV underflows!\n");
+         H1("   --crf-min <float>             With CRF+VBV, limit RF to this value. Default %f\n", param->rc.rfConstantMin);
+diff --git a/source/x265cli.h b/source/x265cli.h
+index b41d73748..b89c7077d 100644
+--- a/source/x265cli.h
++++ b/source/x265cli.h
+@@ -212,6 +212,8 @@ static const struct option long_options[] =
+     { "scaling-list",   required_argument, NULL, 0 },
+     { "lossless",             no_argument, NULL, 0 },
+     { "no-lossless",          no_argument, NULL, 0 },
++    { "lossless-idr",         no_argument, NULL, 0 },
++    { "no-lossless-idr",      no_argument, NULL, 0 },
+     { "no-signhide",          no_argument, NULL, 0 },
+     { "signhide",             no_argument, NULL, 0 },
+     { "no-lft",               no_argument, NULL, 0 }, /* DEPRECATED */

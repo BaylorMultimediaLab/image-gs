@@ -170,13 +170,10 @@ def estimate_bits(indices, channel_refs=None):
     return sum(rans_codec.estimate_stream_bits(stream) for stream in streams)
 
 
-def decode_bitstream(data, reconstruct=None):
+def _read_header(data):
     """
-    Decode a bitstream written by encode_bitstream.
-    reconstruct(attributes) -> (attributes, refine_exponents): optional transform of the attributes as coded (with the positions of two-stage
-    positions as coarse positions << refine_bits) into their indices, which also gives the refinement exponents [P, 2] of two-stage positions
-    in bitstream order (None for zeros); bitstreams with two-stage positions require it.
-    Returns the attributes (with the Gaussians in bitstream order) and the metadata.
+    Header of a bitstream written by encode_bitstream: the entropy coder module, the refinement bits, the number of Gaussians, the metadata,
+    and per attribute (number of channels, steps [C], origins [C], position offsets or reference channels), with a reader after them.
     """
     magic, codec_byte, num_gaussians, meta_len, num_attributes = struct.unpack_from(HEADER, data)
     codec_id, refine_bits = codec_byte & 15, codec_byte >> 4
@@ -195,12 +192,32 @@ def decode_bitstream(data, reconstruct=None):
         else:
             extra = [reader.read_ue() - 1 for _ in range(num_channels)]  # Reference channels
         params.append((num_channels, steps, origins, extra))
+    return modules[codec_id], refine_bits, num_gaussians, meta, params, reader
+
+
+def bitstream_steps(data):
+    """
+    The metadata and the dequantization steps [C] of each attribute of a bitstream written by encode_bitstream, without decoding it.
+    """
+    _, _, _, meta, params, _ = _read_header(data)
+    return meta, [steps for _, steps, _, _ in params]
+
+
+def decode_bitstream(data, reconstruct=None):
+    """
+    Decode a bitstream written by encode_bitstream.
+    reconstruct(attributes) -> (attributes, refine_exponents): optional transform of the attributes as coded (with the positions of two-stage
+    positions as coarse positions << refine_bits) into their indices, which also gives the refinement exponents [P, 2] of two-stage positions
+    in bitstream order (None for zeros); bitstreams with two-stage positions require it.
+    Returns the attributes (with the Gaussians in bitstream order) and the metadata.
+    """
+    module, refine_bits, num_gaussians, meta, params, reader = _read_header(data)
     if refine_bits > 0:
         refine_total = reader.read_ue()
         refine_pos = reader.bit_pos
         reader.bit_pos += refine_total
     num_streams = [1] + [num_channels for num_channels, _, _, _ in params[1:]]
-    groups = modules[codec_id].decode_streams(reader, data, num_streams, num_gaussians)
+    groups = module.decode_streams(reader, data, num_streams, num_gaussians)
     attributes = []
     for idx, ((_, steps, origins, extra), streams) in enumerate(zip(params, groups)):
         if idx == 0:

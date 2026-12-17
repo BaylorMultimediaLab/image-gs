@@ -2,40 +2,37 @@
 #SBATCH --job-name=igs_setup
 #SBATCH --output=results/slurm-logs/%x.%j.out
 #SBATCH --error=results/slurm-logs/%x.%j.err
-#SBATCH --account=lp_h_ai_streaming
-#SBATCH --cluster=wice
-#SBATCH --partition=gpu_a100
-#SBATCH --nodes=1
-#SBATCH --gpus-per-node=1
-#SBATCH --cpus-per-gpu=18
-#SBATCH --time=01:00:00
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=32G
+#SBATCH --gres=shard:20
+#SBATCH --time=03:00:00
 
-# Builds the venv of the sweeps. From the repository root: mkdir -p results/slurm-logs && sbatch slurm/setup.slurm
+# Builds the Podman images of all jobs and checks them with short runs of each kind on Jockey. First image-gs (slurm/Containerfile) at 480p: hybrid
+# encodes with x265 and NVENC (results/hybrid-test), all arms of the ablation and its NVENC anchor (results/ablation-test). Then, on top of it,
+# comparisons (slurm/comparisons/Containerfile): MLVC at 480p (results/mlvc-test) and GSVC at 1080p (results/gsvc-test); if that fails, the jobs of
+# image-gs can still run. From the repository root, with the inputs in media/uvg:
+#   mkdir -p results/slurm-logs && sbatch slurm/setup.slurm
+# Stay logged in until it ends: unlike the other jobs, the image builds use the login session's /run/user/<uid>, which disappears at logout.
 set -eo pipefail
 
-module load cluster/wice/gpu_a100 Python/3.13.1-GCCcore-14.2.0 PyTorch-bundle/2.9.1-foss-2025a-CUDA-12.8.0-whl SciPy-bundle/2025.06-gfbf-2025a
-venv=${VSC_SCRATCH}/image-gs/venv_a100
-python -m venv --clear --system-site-packages "${venv}"
-source "${venv}/bin/activate"
-pip install --upgrade pip
+podman build --build-arg MAX_JOBS="${SLURM_CPUS_PER_TASK}" -t image-gs -f slurm/Containerfile .
 
-# Keep the module builds of torch, numpy, and scipy
-build=$(mktemp -d)
-pip list --format=freeze | grep -iE "^(torch|torchvision|numpy|scipy|pandas)==" > "${build}/constraints.txt"
-pip install -c "${build}/constraints.txt" -r requirements.txt --no-cache-dir
+rm -rf results/hybrid-test results/ablation-test
+for encoder in x265 nvenc; do
+    bash slurm/hybrid/encode.slurm --encoder "${encoder}" --configs live-2s --res 480p --sequences Jockey --qps 32 \
+        --exp_name "hybrid-test/${encoder}"
+    cat "results/hybrid-test/${encoder}/live-2s/480p/Jockey/qp32.json"
+done
+bash slurm/ablation/run.slurm --res 480p --sequences Jockey --budget 2 --exp_name ablation-test
+if [ "$(cat results/ablation-test/*/completed.txt | wc -l)" != 37 ]; then  # 9 arms at 4 rate points and the NVENC anchor
+    echo "Not all runs of the ablation completed (results/ablation-test/*.log)" >&2
+    exit 1
+fi
+echo "image-gs is ready: the ablation and the hybrid can run"
 
-# CUDA and C++ extensions for the A100, built from clean copies
-export TORCH_CUDA_ARCH_LIST="8.0" MAX_JOBS=${SLURM_CPUS_PER_GPU}
-cp -r gsplat "${build}/gsplat"
-cp -r compress/csrc "${build}/rans"
-rm -rf "${build}"/gsplat/build "${build}"/gsplat/gsplat/csrc*.so
-pip install -c "${build}/constraints.txt" --no-cache-dir --no-build-isolation "${build}/gsplat" "${build}/rans" \
-    "git+https://github.com/rahul-goel/fused-ssim/@77aba120314babc98140cd6c7e8c7119fa92cbee"
-rm -rf "${build}"
-
-# LPIPS weights, fetched once instead of in every run
-python -c "import torch; torch.hub.set_dir('models/torch'); import lpips; lpips.LPIPS(net='alex')"
-
-python main.py --exp_name=slurm-smoke --max_time=5
-grep -rq "Lossless decoding verified" results/slurm-smoke
+podman build -t comparisons slurm/comparisons
+rm -rf results/mlvc-test results/gsvc-test
+bash slurm/comparisons/mlvc.slurm --res 480p --sequences Jockey --gops 60 --exp_name mlvc-test
+bash slurm/comparisons/gsvc.slurm --sequence Jockey --frames 4 --iterations 1500 --exp_name gsvc-test
 echo "Setup completed"

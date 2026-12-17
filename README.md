@@ -225,3 +225,57 @@ collection during optimization. At low resolutions on fast GPUs, a step is then 
 | `cuda_graph` | bool | `false` | no | Replay each step from a CUDA graph; requires `realtime`, `quant_mode step` or `none` |
 | `warmup` | ≥ 0 | `2.0` | no | With `realtime`: discarded encode of this many seconds before the real one, so that first-use costs (kernel loading, the first graph capture and rounds) stay out of the budget; `0` disables it |
 | `max_scale` | ≥ 0 | `0.0` | no | Upper bound of the Gaussian scales in pixels (`0` disables it); large Gaussians slow down rasterization |
+
+## Hybrid 2DGS + HEVC Coder
+
+`hybrid/` codes a video into one HEVC stream: Image-GS codes the I-frame of each GoP, and an HEVC encoder (x265 or NVENC) codes the other
+frames, which predict from the render of that I-frame.
+
+```bash
+bash hybrid/build_x265.sh  # once: x265 with lossless I-frames, into the active venv
+# encode: Image-GS trains on the first frame of each GoP; --qp is both the Image-GS and the HEVC QP; --encoder nvenc replaces x265
+python hybrid/encode.py media/uvg/gop/480p/Beauty_60f_step4.yuv beauty.hevc --size 854x480 --gop 30 --qp 32 --realtime --cuda_graph --max_time 4
+# decode: rebuilds the HEVC I-frames, after which any HEVC decoder plays the stream
+python hybrid/decode.py beauty.hevc beauty.decoded.hevc
+ffmpeg -i beauty.decoded.hevc -f rawvideo -pix_fmt yuv420p beauty.yuv
+```
+
+The example input holds every 4th frame of the 120 fps UVG footage, played at 30 fps (the frame rate convention of the studies), as
+`experiments/gop/gop.py` writes it (`media/uvg/gop/<res>/<seq>_<N>f_step4.yuv`).
+
+The encoder replaces the first frame of each GoP with the render of its Image-GS bitstream, encodes all frames with the HEVC encoder, and
+replaces each I-frame's IDR slices with a NAL unit of type 48 (UNSPEC48, which HEVC leaves to applications). That unit holds a byte with
+the encoder, the QP, and the intra mode, followed by the bitstream. The decoder renders each bitstream, codes the render losslessly as an
+I-frame with ffmpeg's libx265, with the block sizes and coding tools that the stream declares, and puts that in place of the unit. A stock
+HEVC decoder skips the unit, so it cannot play the hybrid stream itself. The decoder needs no run files: the bitstream gives the image size
+and the coding options, and the other settings keep their defaults.
+
+- **x265** codes the I-frames losslessly and the other frames at their QP, so these predict from the render itself and the stream decodes to
+  exactly the encoder's frames. x265 has no option for this (`--lossless` applies to all frames), so `hybrid/build_x265.sh` builds x265 4.2
+  with a patch (`hybrid/x265-lossless-idr.patch`) into the active venv; it needs CMake and nasm. The decoder doesn't need the patch.
+- **NVENC** can't code single frames losslessly either, and can't be patched. As a workaround, it codes the I-frames at QP 0, which differ
+  slightly from the renders, so at the decoder the P-frames drift slightly from the encoder's reconstruction until the next I-frame. The
+  encoder needs a GPU with NVENC (not A100 or H100), whose generation sets the quality. Before training, it checks on the first frame that
+  the decoder can rebuild its I-frames. The decoder doesn't need NVENC.
+
+Both require a render that matches the encoder's bit for bit (tested between an A100 and an RTX 2050).
+
+x265 runs with preset medium and `-tune psnr`, NVENC with preset p4 and `-tune hq`, both with constant QP, a key frame at the start of every
+GoP and nowhere else, and without SEI messages.
+
+| Option | Default | Description |
+|---|---|---|
+| `--size` | | `WIDTHxHEIGHT` of a raw yuv420p input (`.yuv`); other inputs are read with ffmpeg |
+| `--gop` | `30` | Frames per GoP |
+| `--fps` | `30` | Frame rate written into the stream |
+| `--frames` | `0` | Code only the first frames (`0`: all) |
+| `--encoder` | `x265` | HEVC encoder of the frames between the I-frames: `x265` or `nvenc` |
+| `--structure` | `lowdelay` | `lowdelay` (P-frames only) or `randomaccess` (x265's default B-frames; not with NVENC) |
+| `--intra` | `lossless` | `lossless`: lossless I-frames (NVENC: QP 0), so that the other frames predict from (nearly) the render itself; `qp`: x265's usual I-frame QP (QP − 3; not with NVENC), which the decoder repeats with the patched x265 |
+| `--bitstreams` | | Comma-separated existing Image-GS bitstreams, one per GoP, instead of training |
+| `--runs` | | Directory for the Image-GS runs of the I-frames (default: temporary) |
+| `--hevc_out` | | Also write the HEVC encoder's stream, with its own I-frames of the renders |
+| `--hevc_only` | | Also encode the video with the HEVC encoder alone (same settings, its own I-frames at QP − 3) into this file, timed like the hybrid encode |
+| `--record` | | Write the sizes and timings (per GoP: warm-up, training, render; HEVC encoder; mux) and the machine (GPU, driver, CPU, ffmpeg, x265) to this JSON file |
+
+All Image-GS options of `main.py` apply to the I-frames (e.g., `--max_time`, `--realtime`, `--prune_max_interval`).

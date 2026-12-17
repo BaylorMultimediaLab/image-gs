@@ -289,3 +289,46 @@ def bitstream_meta(img_h, img_w, quant_mode, color_space, feat_prediction, feat_
         if pos_step is not None:
             meta += struct.pack("<f", pos_step)
     return meta
+
+
+def read_bitstream_meta(meta):
+    """
+    The settings in the model metadata of a bitstream (bitstream_meta), by their names in cfgs/default.yaml: img_h, img_w, quant_mode,
+    color_space, feat_prediction, feat_step_adapt, scale_prediction, rot_step_adapt, pos_step_adapt, and the parameters of the per-Gaussian
+    steps that are on. A byte 2 after the image settings is read as per-Gaussian feature steps if the rest then fits: in YUV, the metadata
+    of rotation steps alone (geometry flags 2) without feature steps is the same bytes.
+    """
+    img_h, img_w, quant_mode, color_space, feat_prediction = struct.unpack_from("<IIBBB", meta)
+    start = struct.calcsize("<IIBBB")
+    for feat_steps in (True, False):
+        settings = {"img_h": img_h, "img_w": img_w, "quant_mode": ["minmax", "step"][quant_mode], "color_space": ["rgb", "yuv"][color_space],
+                    "feat_prediction": bool(feat_prediction), "feat_step_adapt": "none", "scale_prediction": False, "rot_step_adapt": "none",
+                    "pos_step_adapt": "none"}
+        pos = start
+        if feat_steps:
+            if pos >= len(meta) or meta[pos] != 2:
+                continue
+            gammas = 2 if settings["color_space"] == "yuv" else 1
+            if pos + 1 + 4 * gammas > len(meta):
+                continue
+            settings.update(feat_step_adapt="weight", feat_step_gamma=struct.unpack_from("<f", meta, pos + 1)[0])
+            if gammas == 2:
+                settings["uv_step_gamma"] = struct.unpack_from("<f", meta, pos + 5)[0]
+            pos += 1 + 4 * gammas
+        if pos < len(meta):
+            flags = meta[pos]
+            pos += 1
+            settings["scale_prediction"] = bool(flags & 1)
+            if flags & 2 and pos + 8 <= len(meta):
+                settings["rot_step_aspect"], settings["rot_step_gamma"] = struct.unpack_from("<ff", meta, pos)
+                settings["rot_step_adapt"] = "aspect"
+                pos += 8
+            if flags & 4 and pos + 4 <= len(meta):
+                settings["pos_step_gamma"] = struct.unpack_from("<f", meta, pos)[0]
+                settings["pos_step_adapt"] = "major"
+                pos += 4
+            if flags & ~7:
+                continue
+        if pos == len(meta):
+            return settings
+    raise ValueError(f"Unexpected bitstream metadata of {len(meta)} bytes")

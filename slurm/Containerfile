@@ -1,0 +1,38 @@
+# Podman image of all jobs on the DFL cluster (slurm/setup.slurm builds it), for the RTX PRO 6000 Blackwell (compute capability 12.0): the README's
+# setup in /opt/venv with the patched x265, an ffmpeg with NVENC, and the original Image-GS in /opt/imagegs for the ablation. The jobs mount the
+# repository, so that only changes to gsplat/, compress/csrc/, requirements.txt, or the patches need a new image.
+FROM docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
+COPY --from=docker.io/astral/uv:0.13 /uv /usr/local/bin/uv
+
+# As root, because rootless Podman without subordinate user IDs has no other user to which apt could drop its privileges
+RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/sandbox \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake ffmpeg git nasm && rm -rf /var/lib/apt/lists/*
+
+ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1 UV_COMPILE_BYTECODE=1 VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:${PATH}
+RUN uv venv --python 3.13 /opt/venv
+WORKDIR /build
+COPY requirements.txt ./
+# scikit-image: for the original Image-GS
+RUN uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128 \
+    && uv pip install setuptools==78.1.0 wheel scikit-image==0.26.0 -r requirements.txt
+
+# The architectures of the CUDA extensions (the second variable is fused-ssim's); the build sees no GPU from which they could be derived
+ARG MAX_JOBS=16
+ENV TORCH_CUDA_ARCH_LIST=12.0 CUDA_ARCHITECTURES=120
+
+# The original Image-GS (commit 7f74702, with the input image in the log folder) with its LPIPS weights, in a venv in which its gsplat precedes
+# the packages of /opt/venv
+COPY slurm/ablation/imagegs.patch ./
+RUN git clone --quiet https://github.com/NYU-ICL/image-gs.git /opt/imagegs/code && cd /opt/imagegs/code && git checkout --quiet 7f74702 \
+    && git apply /build/imagegs.patch \
+    && python -c "import torch; torch.hub.set_dir('models/torch'); import lpips; lpips.LPIPS(net='alex')" \
+    && uv venv --python /opt/venv/bin/python /opt/imagegs/venv \
+    && python -c "import site; print(site.getsitepackages()[0])" > /opt/imagegs/venv/lib/python3.13/site-packages/opt-venv.pth \
+    && uv pip install --python /opt/imagegs/venv/bin/python --no-deps --no-build-isolation ./gsplat
+
+COPY gsplat gsplat
+COPY compress/csrc rans
+RUN rm -rf gsplat/build gsplat/gsplat/csrc*.so rans/build && uv pip install --no-build-isolation ./gsplat ./rans \
+        git+https://github.com/rahul-goel/fused-ssim/@77aba120314babc98140cd6c7e8c7119fa92cbee
+COPY hybrid/build_x265.sh hybrid/x265-lossless-idr.patch x265/
+RUN bash x265/build_x265.sh

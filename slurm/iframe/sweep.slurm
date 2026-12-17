@@ -1,28 +1,26 @@
 #!/bin/bash
-#SBATCH --job-name=igs_sweep
-#SBATCH --output=results/slurm-logs/%x.%j.out
-#SBATCH --error=results/slurm-logs/%x.%j.err
-#SBATCH --account=lp_h_ai_streaming
-#SBATCH --cluster=wice
-#SBATCH --partition=gpu_a100
-#SBATCH --nodes=1
-#SBATCH --gpus-per-node=1
-#SBATCH --cpus-per-gpu=18
+#SBATCH --job-name=igs
+#SBATCH --dependency=singleton
+#SBATCH --output=results/slurm-logs/sweep.%j.out
+#SBATCH --error=results/slurm-logs/sweep.%j.err
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=32G
+#SBATCH --gpus=1
 #SBATCH --time=01:00:00
+#SBATCH --signal=B:TERM@60
 
 # Runs main.py once per combination of the arguments, one after the other. Comma-separated values span a grid (here 3 x 4 x 4 = 48 runs):
-#   sbatch slurm/sweep.slurm --exp_name=my-experiment --realtime --cuda_graph --max_time=2,4,10,20 --qp=22,27,32,37 \
+#   sbatch slurm/iframe/sweep.slurm --exp_name=my-experiment --realtime --cuda_graph --max_time=2,4,10,20 --qp=22,27,32,37 \
 #       --res=480p --sequences=Beauty,Bosphorus,Jockey
-# --res and --sequences (defaults 480p,720p and Beauty,Bosphorus,Jockey) select the frames uvg/<res>/<sequence>_0001.png; --input_path
-# replaces them. slurm/submit.sh sets the time limit from the budgets. Results go to $VSC_DATA/image-gs/<exp_name>, off the small home
-# partition.
+# --res and --sequences (defaults 480p,720p and all 7 UVG sequences) select the frames uvg/<res>/<sequence>_0001.png; --input_path
+# replaces them. A run takes its budget plus about 10 s; for sweeps of more than an hour, pass sbatch a longer --time before the script. Jobs
+# named igs wait for each other (singleton), so that they never take both GPUs of the node. Runs in the image of slurm/setup.slurm; results go to
+# results/<exp_name>.
 set -eo pipefail
 
-module load cluster/wice/gpu_a100 Python/3.13.1-GCCcore-14.2.0 PyTorch-bundle/2.9.1-foss-2025a-CUDA-12.8.0-whl SciPy-bundle/2025.06-gfbf-2025a
-source "${VSC_SCRATCH}/image-gs/venv_a100/bin/activate"
-
 res=480p,720p
-sequences=Beauty,Bosphorus,Jockey
+sequences=Beauty,Bosphorus,HoneyBee,Jockey,ReadySetGo,ShakeNDry,YachtRide
 args=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -43,6 +41,7 @@ if [[ " ${args[*]} " != *" --input_path"* ]]; then
     args=(--input_path="$(IFS=,; echo "${inputs[*]}")" "${args[@]}")
 fi
 set -- "${args[@]}"
+source slurm/container.sh
 
 combinations=1
 for arg in "$@"; do
@@ -64,5 +63,5 @@ for ((task = 0; task < combinations; task++)); do
         args+=("${key}${values[i % ${#values[@]}]}")
         i=$((i / ${#values[@]}))
     done
-    python main.py --log_root="${VSC_DATA}/image-gs" "${args[@]}" || echo "Combination ${task} failed: ${args[*]}" >&2
+    in_container python main.py "${args[@]}" || echo "Combination ${task} failed: ${args[*]}" >&2
 done

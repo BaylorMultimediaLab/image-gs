@@ -1,0 +1,20 @@
+# Podman image of the methods that the paper compares with, on the DFL cluster (slurm/setup.slurm builds it on top of image-gs): MLVC and GSVC,
+# unmodified, each in its own environment, and an ffmpeg with libvmaf that scores them.
+FROM localhost/image-gs
+COPY --from=docker.io/mwader/static-ffmpeg:8.1.2 /ffmpeg /usr/local/bin/ffmpeg-vmaf
+
+# MLVC with its locked dependencies, its entropy coder, and its PSNR checkpoint
+ADD https://mlvideopub.blob.core.windows.net/mlvc/models/mlvc-psnr-v1.ckpt /opt/mlvc-checkpoints/pretrained/
+RUN echo "834adaab680837c4106a9bb62e5778b3f13729b4fe6f751797e0747214f5cca1  /opt/mlvc-checkpoints/pretrained/mlvc-psnr-v1.ckpt" | sha256sum --check \
+    && git clone --quiet https://github.com/microsoft/mlvc.git /opt/mlvc && cd /opt/mlvc && git checkout --quiet b881d79 \
+    && uv sync --frozen --no-dev --extra onnxruntime --python 3.12 \
+    && uv pip install --python .venv/bin/python ./packages/msrtc_rans
+
+# GSVC with its requirements, except for PyTorch: the authors' 2.3.1 does not support Blackwell
+RUN git clone --quiet https://github.com/LonganWANG-cs/GSVC.git /opt/gsvc && cd /opt/gsvc && git checkout --quiet 21f3539 \
+    && uv venv --python 3.12 .venv \
+    && uv pip install --python .venv/bin/python torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128 \
+    && grep -v '^torch' requirements.txt > /build/gsvc-requirements.txt \
+    && uv pip install --python .venv/bin/python --exclude-newer 2026-12-16 setuptools==78.1.0 wheel jaxtyping 'rich>=12' \
+        -r /build/gsvc-requirements.txt \
+    && uv pip install --python .venv/bin/python --no-deps --no-build-isolation ./gsplat
