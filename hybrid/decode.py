@@ -1,7 +1,7 @@
 """
 Hybrid 2DGS + HEVC decoder: turns a stream of hybrid/encode.py into an HEVC stream that any HEVC decoder plays. Each NAL unit with an Image-GS
-bitstream is decoded and rendered, and an HEVC I-frame of the render replaces it (hybrid/codec.py): lossless, coded by ffmpeg's libx265, so
-that the decoder needs neither the encoder's patched x265 nor NVENC. With --intra qp streams, it repeats the encoder's x265 encode instead.
+bitstream is decoded and rendered, and a lossless HEVC I-frame of the render replaces it (hybrid/codec.py), for which the decoder needs neither
+x265 nor NVENC. With --intra qp streams, it repeats the encoder's x265 encode instead.
 Usage (repository root):
     .venv/bin/python hybrid/decode.py <input.hevc> <output.hevc> [--device cuda:0]
     ffmpeg -i <output.hevc> -f rawvideo -pix_fmt yuv420p <output.yuv>    # the decoded frames
@@ -36,7 +36,7 @@ def main():
         render = renderer.render(bitstream)
         height, width = render.shape[:2]
         frame = rgb_to_yuv(render)
-        out.append(rebuild_iframe(frame, width, height, encoder, qp, intra, last[SPS], last[PPS]))
+        out.append(rebuild_iframe(frame, width, height, qp, intra, last[SPS], last[PPS]))
         print(f"GoP {gop}: Image-GS {len(bitstream)} B ({width}x{height}, {encoder}, QP {qp}, intra {intra}) -> I-frame {len(out[-1])} B, "
               f"{perf_counter() - start:.2f} s", flush=True)
         gop += 1

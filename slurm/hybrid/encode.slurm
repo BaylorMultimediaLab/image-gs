@@ -11,25 +11,15 @@
 #SBATCH --time=24:00:00
 #SBATCH --signal=B:TERM@60
 
-# End-to-end encodes with the hybrid 2DGS + HEVC coder (hybrid/encode.py) on the DFL cluster: the UVG sequences at every 4th frame, played at
-# 30 fps, low-delay, with real-time Image-GS I-frames, in the image of slurm/setup.slurm. One job per HEVC encoder, from the repository root:
-#   sbatch slurm/hybrid/encode.slurm --encoder x265   # about 9-14 h
-#   sbatch slurm/hybrid/encode.slurm --encoder nvenc  # about 6-9 h
-# It takes a whole GPU, because Image-GS trains for a fixed time, and runs the encodes one after the other. Jobs named igs wait for each other
-# (singleton), so that they never take both GPUs of the node. Configurations:
-#   live-2s, live-4s  GoPs as long as the Image-GS budget (2 s = 60 frames, 4 s = 120 frames), so that one GPU trains each GoP's I-frame
-#                     while the GoP before it plays
-#   vod-20s           1 s GoPs (30 frames) with 20 s per I-frame
-# A part of the grid: --configs live-2s,... --res 480p,... --sequences Beauty,... --qps 22,... --exp_name <name> (default hybrid-<encoder>).
-# Inputs: media/uvg/gop/<res>/<sequence>_<N>f_step4.yuv (N = 150, ShakeNDry 75) as experiments/gop/gop.py writes them. Outputs per sequence and
-# QP in results/<exp_name>/<configuration>/<res>/<sequence>/: qp<QP>.hevc (the hybrid stream), qp<QP>.<encoder>.hevc (the HEVC encoder's
-# stream, with its own I-frames of the renders), qp<QP>.hevc-only.hevc (the HEVC encoder alone), qp<QP>.json (sizes, timings, machine),
-# qp<QP>-runs/ (the Image-GS runs of the I-frames, without checkpoints). Encodes with a JSON are skipped, so that a resubmitted or requeued
-# job continues.
+# Configurations:
+#   live-2s, live-4s, live-8s  GoPs of 2, 4 and 8 s (60, 120 and 240 frames); each I-frame is finished within its GoP's duration, everything
+#                              included (--live). For live-8s, the sequences, which are shorter than the GoP, run back and forth for 16 s.
+#   vod-20s                    1 s GoPs (30 frames) with 20 s of training per I-frame
+# Inputs: media/uvg/gop/<res>/<sequence>_<N>f_step4.yuv (N = 150, ShakeNDry 75)
 set -eo pipefail
 
 encoder=x265
-configs=live-2s,live-4s,vod-20s
+configs=live-2s,live-4s,live-8s,vod-20s
 res=480p,720p,1080p,2160p
 sequences=Beauty,Bosphorus,HoneyBee,Jockey,ReadySetGo,ShakeNDry,YachtRide
 qps=22,27,32,37
@@ -42,17 +32,19 @@ while [ $# -gt 0 ]; do
     esac
 done
 exp_name=${exp_name:-hybrid-${encoder}}
-declare -A gop=([live-2s]=60 [live-4s]=120 [vod-20s]=30)
-declare -A budget=([live-2s]=2 [live-4s]=4 [vod-20s]=20)
+declare -A gop=([live-2s]=60 [live-4s]=120 [live-8s]=240 [vod-20s]=30)
+declare -A timing=([live-2s]="--live" [live-4s]="--live" [live-8s]="--live --frames 480 --back_and_forth" [vod-20s]="--max_time 20")
 declare -A interval=([480p]=100 [720p]=50 [1080p]=50 [2160p]=50)  # Pruning interval (README table)
+declare -A x265_threads=([480p]=4 [720p]=4 [1080p]=8 [2160p]=16)  # Tuned on the node, whose CPUs clock down with more threads
 declare -A sizes=([480p]=854x480 [720p]=1280x720 [1080p]=1920x1080 [2160p]=3840x2160)
 declare -A clip_frames=([ShakeNDry]=75)  # 150 for the others
 source slurm/container.sh
 
 for config in ${configs//,/ }; do
     for r in ${res//,/ }; do
-        flags=(--gop "${gop[${config}]}" --realtime --cuda_graph --max_time "${budget[${config}]}" --prune_max_interval "${interval[${r}]}")
-        if [ "${r}" = 2160p ] && [ "${budget[${config}]}" = 2 ]; then
+        flags=(--gop "${gop[${config}]}" ${timing[${config}]} --realtime --cuda_graph --prune_max_interval "${interval[${r}]}"
+            --x265_threads "${x265_threads[${r}]}")
+        if [ "${r}" = 2160p ] && [ "${config}" = live-2s ]; then
             flags+=(--prune_max_ratio 0.25 --prune_add_ratio 0.25)  # README table
         fi
         for sequence in ${sequences//,/ }; do

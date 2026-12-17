@@ -1,6 +1,6 @@
 """
-Build of the C++ modules of compress/: the rANS coder of compress/rans_codec.py (Python module igs_rans) and the feature prediction of
-compress/prediction.py (igs_prediction). From the repository root:
+Build of the C++ modules: the rANS coder of compress/rans_codec.py (Python module igs_rans), the feature prediction of compress/prediction.py
+(igs_prediction), and the I-frame writer of the hybrid decoder, hybrid/codec.py (igs_iframe). From the repository root:
     pip install compress/csrc --no-build-isolation
 The build uses the pybind11 headers bundled with PyTorch (hence --no-build-isolation); the modules do not link against PyTorch.
 """
@@ -21,9 +21,9 @@ def source_hash(source):
 
 setup(
     name="igs-rans",
-    version="1.1",
+    version="1.2",
     ext_modules=[Extension(module, sources=[source], include_dirs=include_paths()[:1], language="c++",
                            extra_compile_args=["-O3", "-std=c++17", "-pthread", "-ffp-contract=off", f'-DSOURCE_HASH="{source_hash(source)}"'],
                            extra_link_args=["-pthread"])
-                 for module, source in [("igs_rans", "rans.cpp"), ("igs_prediction", "prediction.cpp")]],
+                 for module, source in [("igs_rans", "rans.cpp"), ("igs_prediction", "prediction.cpp"), ("igs_iframe", "iframe.cpp")]],
 )

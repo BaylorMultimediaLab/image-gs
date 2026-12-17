@@ -137,24 +137,30 @@ def load_images(load_path):
             if image.shape[-1] == 4:
                 image = image[..., :3]
             image = image[..., ::-1]
-        num_channels = image.shape[-1]
-        num_channels_list.append(num_channels)
-        # 8 bit color depth
-        if image.dtype == np.uint8:
-            image = image.astype(np.float32) / 255.0
-            bit_depth_list.append(8)
-        # 16 bit color depth
-        elif image.dtype == np.uint16:
-            image = image.astype(np.float32) / 65535.0
-            bit_depth_list.append(16)
-        # 32 bit color depth
-        else:
-            if image.dtype != np.float32:
-                raise ValueError(f"Unsupported image dtype: {image.dtype}")
-            bit_depth_list.append(32)
-        image = image.transpose(2, 0, 1)
+        image, num_channels, bit_depth = normalize_image(image)
         image_list.append(image)
+        num_channels_list.append(num_channels)
+        bit_depth_list.append(bit_depth)
     return np.concatenate(image_list, axis=0), num_channels_list, image_fname_list, bit_depth_list
+
+
+def normalize_image(image):
+    """
+    The image [H, W, C] (uint8, uint16, or float32) as float32 values [C, H, W], integers divided by their maximum, its number of channels, and
+    its bit depth.
+    """
+    # 8 bit color depth
+    if image.dtype == np.uint8:
+        image, bit_depth = image.astype(np.float32) / 255.0, 8
+    # 16 bit color depth
+    elif image.dtype == np.uint16:
+        image, bit_depth = image.astype(np.float32) / 65535.0, 16
+    # 32 bit color depth
+    elif image.dtype == np.float32:
+        bit_depth = 32
+    else:
+        raise ValueError(f"Unsupported image dtype: {image.dtype}")
+    return image.transpose(2, 0, 1), image.shape[-1], bit_depth
 
 
 def to_output_format(image, image_format):

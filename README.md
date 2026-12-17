@@ -17,7 +17,7 @@ pip install -r requirements.txt
 export TORCH_CUDA_ARCH_LIST="8.6"
 pip install ./gsplat --no-build-isolation
 pip install git+https://github.com/rahul-goel/fused-ssim/@77aba120314babc98140cd6c7e8c7119fa92cbee --no-build-isolation
-# C++ rANS coder
+# C++ modules: rANS coder, feature prediction, I-frames of the hybrid decoder
 pip install ./compress/csrc --no-build-isolation
 ```
 
@@ -246,13 +246,12 @@ The example input holds every 4th frame of the 120 fps UVG footage, played at 30
 The encoder replaces the first frame of each GoP with the render of its Image-GS bitstream, encodes all frames with the HEVC encoder, and
 replaces each I-frame's IDR slices with a NAL unit of type 48 (UNSPEC48, which HEVC leaves to applications). That unit holds a byte with
 the encoder, the QP, and the intra mode, followed by the bitstream. The decoder renders each bitstream, codes the render losslessly as an
-I-frame with ffmpeg's libx265, with the block sizes and coding tools that the stream declares, and puts that in place of the unit. A stock
-HEVC decoder skips the unit, so it cannot play the hybrid stream itself. The decoder needs no run files: the bitstream gives the image size
-and the coding options, and the other settings keep their defaults.
+I-frame that fits the stream, and puts that in place of the unit. A stock HEVC decoder skips the unit, so it cannot play the hybrid stream
+itself. The decoder needs no run files: the bitstream gives the image size and the coding options, and the other settings keep their defaults.
 
 - **x265** codes the I-frames losslessly and the other frames at their QP, so these predict from the render itself and the stream decodes to
   exactly the encoder's frames. x265 has no option for this (`--lossless` applies to all frames), so `hybrid/build_x265.sh` builds x265 4.2
-  with a patch (`hybrid/x265-lossless-idr.patch`) into the active venv; it needs CMake and nasm. The decoder doesn't need the patch.
+  with a patch (`hybrid/x265-lossless-idr.patch`) into the active venv; it needs CMake and nasm. The decoder doesn't need x265.
 - **NVENC** can't code single frames losslessly either, and can't be patched. As a workaround, it codes the I-frames at QP 0, which differ
   slightly from the renders, so at the decoder the P-frames drift slightly from the encoder's reconstruction until the next I-frame. The
   encoder needs a GPU with NVENC (not A100 or H100), whose generation sets the quality. Before training, it checks on the first frame that
@@ -269,13 +268,16 @@ GoP and nowhere else, and without SEI messages.
 | `--gop` | `30` | Frames per GoP |
 | `--fps` | `30` | Frame rate written into the stream |
 | `--frames` | `0` | Code only the first frames (`0`: all) |
+| `--back_and_forth` | off | Run a raw `.yuv` input back and forth until it has `--frames` frames |
+| `--live` | off | Finish each I-frame within a GoP's duration, everything included: the training gets the time that the rest leaves, instead of `--max_time`; requires `--realtime` and `--warmup` |
 | `--encoder` | `x265` | HEVC encoder of the frames between the I-frames: `x265` or `nvenc` |
+| `--x265_threads` | `0` | Size of x265's thread pool (`0`: x265's default, all CPUs of the machine); changes its speed, not its stream |
 | `--structure` | `lowdelay` | `lowdelay` (P-frames only) or `randomaccess` (x265's default B-frames; not with NVENC) |
 | `--intra` | `lossless` | `lossless`: lossless I-frames (NVENC: QP 0), so that the other frames predict from (nearly) the render itself; `qp`: x265's usual I-frame QP (QP − 3; not with NVENC), which the decoder repeats with the patched x265 |
 | `--bitstreams` | | Comma-separated existing Image-GS bitstreams, one per GoP, instead of training |
 | `--runs` | | Directory for the Image-GS runs of the I-frames (default: temporary) |
 | `--hevc_out` | | Also write the HEVC encoder's stream, with its own I-frames of the renders |
 | `--hevc_only` | | Also encode the video with the HEVC encoder alone (same settings, its own I-frames at QP − 3) into this file, timed like the hybrid encode |
-| `--record` | | Write the sizes and timings (per GoP: warm-up, training, render; HEVC encoder; mux) and the machine (GPU, driver, CPU, ffmpeg, x265) to this JSON file |
+| `--record` | | Write the sizes, the timings (per GoP: warm-up, training, the whole I-frame; HEVC encoder without its waiting for I-frames; mux), and the machine (GPU, driver, CPU, ffmpeg, x265) to this JSON file |
 
 All Image-GS options of `main.py` apply to the I-frames (e.g., `--max_time`, `--realtime`, `--prune_max_interval`).

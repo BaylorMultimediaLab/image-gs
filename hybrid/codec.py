@@ -11,9 +11,10 @@ stream that any HEVC decoder plays.
 Intra modes, i.e., how the HEVC encoder codes the render, from which the other frames of the GoP predict:
 - "lossless": x265 codes it losslessly, with a patch (hybrid/build_x265.sh), since x265 itself codes either all frames losslessly or none.
   NVENC has the same limit and cannot be patched, so it codes the render at QP 0 instead, which nearly equals it (Jockey 1080p: 98.3% of the
-  samples exact, the others within 2). The decoder codes the render losslessly with any libx265, under the block sizes and coding tools of
-  the stream's SPS (lossless_iframe), and needs neither the patch nor NVENC. x265 streams then decode to the encoder's frames; in NVENC
-  streams the P-frames drift slightly from them until the next I-frame, because NVENC's own I-frame is not exactly the render.
+  samples exact, the others within 2). The decoder codes the render losslessly with a writer of its own (lossless_iframe), which takes a
+  fraction of an encoder's time because it does not search for a small size, and needs neither x265 nor NVENC. x265 streams then decode to
+  the encoder's frames; in NVENC streams the P-frames drift slightly from them until the next I-frame, because NVENC's own I-frame is not
+  exactly the render.
 - "qp" (x265 only): at x265's usual I-frame QP (QP - 3). The decoder repeats the encode with the encoder's x265; the IDR slices depend only
   on the QP, not on the GoP length, the B-frames, or the frame rate, so a one-frame encode gives them.
 Both require that the decoder renders the bitstream exactly as the encoder did (tested between an A100 and an RTX 2050).
@@ -21,6 +22,10 @@ Both require that the decoder renders the bitstream exactly as the encoder did (
 x265 settings (those of the x265 anchors of the studies): preset medium, --tune psnr, constant QP, a key frame at the start of every GoP and
 nowhere else, no informational SEI. NVENC settings (those of the NVENC anchors): preset p4, -tune hq, constant QP, no B-frames, the same key
 frames, no SEI; the NVENC generation of the GPU sets the quality.
+
+Padding: the HEVC encoders code whole blocks, so they extend the frames at the right and the bottom (480p: 854 to 856 or 864 columns). The SPS
+crops this from the output, but the P-frames can predict from it, so the decoder has to pad its I-frames alike: by repeating the last column and
+row, as x265 does. How NVENC pads depends on the machine, so it gets frames that are padded already (nvenc_command).
 """
 import argparse
 import logging
@@ -38,6 +43,7 @@ import torch
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, REPO)
 from compress import bitstream_steps  # noqa: E402
+from compress.common import load_extension  # noqa: E402
 from compress.quantization import read_bitstream_meta  # noqa: E402
 from model import GaussianSplatting2D  # noqa: E402
 from utils.misc_utils import load_cfg  # noqa: E402
@@ -51,6 +57,7 @@ X265 = os.path.join(sys.prefix, "bin", "x265")  # The patched x265 (hybrid/build
 INTRA = {"lossless": ["--lossless-idr"], "qp": []}  # x265 options of the intra modes
 # NVENC options of the intra modes (lossless: QP 0); ffmpeg sets the I-frame QP to QP * i_qfactor + i_qoffset and takes a factor of 0 as unset
 NVENC_INTRA = {"lossless": ["-i_qfactor", "0.0001", "-i_qoffset", "0"], "qp": ["-i_qfactor", "1", "-i_qoffset", "-3"]}
+NVENC_CTU = 32  # Width and height of NVENC's CTUs, to whole ones of which it pads
 STRUCTURES = {"lowdelay": ["--bframes", "0"], "randomaccess": []}  # Low-delay P, or x265's default B-frames
 SWS = ["-sws_flags", "accurate_rnd+full_chroma_int"]  # No rounding bias in RGB -> yuv420p
 
@@ -101,7 +108,7 @@ def read_gs_unit(unit):
 
 def sps_tools(unit):
     """
-    The syntax elements of a sequence parameter set (NAL unit) on which the slices of an I-frame depend: {name: value}.
+    The syntax elements of a sequence parameter set (NAL unit) on which the I-frame of lossless_iframe depends: {name: value}.
     """
     bits, position = "".join(f"{byte:08b}" for byte in unescape(unit)), 0
 
@@ -122,14 +129,16 @@ def sps_tools(unit):
     if sub_layers:
         present = [(u(1), u(1)) for _ in range(8)]
         u(sum(88 * profile + 8 * level for profile, level in present[:sub_layers]))
-    tools["sps_id"], tools["chroma_format_idc"] = ue(), ue()
-    if tools["chroma_format_idc"] == 3:
-        tools["separate_colour_plane"] = u(1)
+    tools["sps_id"] = ue()
+    if ue() != 1:
+        raise ValueError("The stream is not 4:2:0")
     tools["width"], tools["height"] = ue(), ue()
     if u(1):  # Conformance window
         for _ in range(4):
             ue()
-    tools["bit_depth_luma"], tools["bit_depth_chroma"], poc_bits = ue() + 8, ue() + 8, ue() + 4
+    if (ue(), ue()) != (0, 0):
+        raise ValueError("The stream is not 8-bit")
+    ue()  # Picture order count bits
     for _ in range(sub_layers + 1 if u(1) else 1):  # Picture buffering
         ue(), ue(), ue()
     tools["log2_min_cu"] = ue() + 3
@@ -139,32 +148,11 @@ def sps_tools(unit):
     ue()  # Transform hierarchy depth of inter blocks
     tools["tu_intra_depth"] = ue()
     if u(1):
-        raise ValueError("The stream uses scaling lists, which x265's I-frame cannot match")
+        raise ValueError("The stream uses scaling lists, which are not supported")
     u(1)  # Asymmetric inter partitions
-    tools["sao"], tools["pcm"] = u(1), u(1)
-    if tools["pcm"]:
-        u(8), ue(), ue(), u(1)
-    reference_sets = []  # Short-term reference picture sets, as picture order count differences
-    for index in range(ue()):
-        pocs = []
-        if index and u(1):  # Predicted from the set before
-            delta = (-1) ** u(1) * (ue() + 1)
-            for poc in reference_sets[-1] + [0]:
-                if (u(1) or u(1)) and poc + delta != 0:
-                    pocs.append(poc + delta)
-            pocs = sorted([poc for poc in pocs if poc < 0], reverse=True) + sorted(poc for poc in pocs if poc > 0)
-        else:
-            for sign, count in [(-1, ue()), (1, ue())]:
-                poc = 0
-                for _ in range(count):
-                    poc += sign * (ue() + 1)
-                    u(1)
-                    pocs.append(poc)
-        reference_sets.append(pocs)
-    if u(1):  # Long-term reference pictures
-        u(ue() * (poc_bits + 1))
-    u(1)  # Temporal motion vector prediction
-    tools["strong_intra_smoothing"] = u(1)
+    tools["sao"] = bool(u(1))
+    if u(1):
+        raise ValueError("The stream uses PCM blocks, which are not supported")
     return tools
 
 
@@ -188,11 +176,15 @@ def x265_command(width, height, fps, qp, gop, structure, intra, out):
 def nvenc_command(width, height, fps, qp, gop, intra, out):
     """
     ffmpeg command that encodes yuv420p frames from stdin with NVENC into the Annex B stream out ("-" for stdout), without NVENC's picture
-    timing SEI (NAL unit type 39).
+    timing SEI (NAL unit type 39). Pads the frames to whole CTUs by repeating their last column and row, and lets the SPS crop that from the
+    output.
     """
-    return [*raw_input(width, height, fps), "-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "constqp", "-qp", str(qp),
-            *NVENC_INTRA[intra], "-g", str(gop), "-bf", "0", "-no-scenecut", "1", "-strict_gop", "1", "-bsf:v",
-            "filter_units=remove_types=39", "-f", "hevc", out]
+    right, bottom = -width % NVENC_CTU, -height % NVENC_CTU
+    padding = f"pad={width + right}:{height + bottom},fillborders=right={right}:bottom={bottom}:mode=smear"
+    crop = f"hevc_metadata=crop_right={right}:crop_bottom={bottom}"
+    return [*raw_input(width, height, fps), "-vf", padding, "-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "constqp",
+            "-qp", str(qp), *NVENC_INTRA[intra], "-g", str(gop), "-bf", "0", "-no-scenecut", "1", "-strict_gop", "1",
+            "-bsf:v", f"{crop},filter_units=remove_types=39", "-f", "hevc", out]
 
 
 def intra_slices(frame, width, height, qp):
@@ -205,47 +197,34 @@ def intra_slices(frame, width, height, qp):
 
 def pad_frame(frame, width, height, coded_width, coded_height):
     """
-    The yuv420p frame with black (Y 0, U and V 128) added at the right and the bottom up to the coded size, as NVENC pads its input.
+    The yuv420p frame extended at the right and the bottom to the coded size, by repeating its last column and row.
     """
-    samples = np.frombuffer(frame, np.uint8)
-    luma = np.zeros((coded_height, coded_width), np.uint8)
-    luma[:height, :width] = samples[:width * height].reshape(height, width)
-    chroma = np.full((2, coded_height // 2, coded_width // 2), 128, np.uint8)
-    chroma[:, :height // 2, :width // 2] = samples[width * height:].reshape(2, height // 2, width // 2)
-    return luma.tobytes() + chroma.tobytes()
+    samples, out = np.frombuffer(frame, np.uint8), []
+    luma, chroma = samples[:width * height].reshape(1, height, width), samples[width * height:].reshape(2, height // 2, width // 2)
+    for planes, scale in [(luma, 1), (chroma, 2)]:
+        out.append(np.pad(planes, ((0, 0), (0, (coded_height - height) // scale), (0, (coded_width - width) // scale)), mode="edge"))
+    return b"".join(planes.tobytes() for planes in out)
 
 
-def lossless_iframe(frame, width, height, encoder, sps, pps):
+def lossless_iframe(frame, width, height, sps, pps):
     """
-    NAL units (bytes) that show one yuv420p frame exactly as an I-frame of a stream of the encoder with the given SPS and PPS: x265's PPS and
-    the IDR slices of its lossless encode with the block sizes and coding tools of the SPS, then the stream's PPS again for the other frames.
-    For NVENC, the frame is padded to the coded size of the SPS (whole CTUs, e.g., 736 lines for 720p), because the P-frames can predict from
-    the padding; the SPS crops it from the output. x265 pads its input the same way in both encodes. Raises if x265 cannot match the SPS.
+    NAL units (bytes) that show one yuv420p frame exactly as an I-frame of a stream with the given SPS and PPS: a PPS for lossless coding and
+    the IDR slices (compress/csrc/iframe.cpp), then the stream's PPS again for the other frames. The frame is padded to the coded size of the
+    SPS. Raises if the SPS has coding tools or block sizes that the writer does not support.
     """
+    # Loaded here, because encoding with x265 does not need it
+    writer = load_extension("igs_iframe", "iframe.cpp")
     tools = sps_tools(sps)
-    if encoder == "nvenc":
-        frame = pad_frame(frame, width, height, tools["width"], tools["height"])
-        width, height = tools["width"], tools["height"]
-    params = (f"lossless=1:ctu={1 << tools['log2_ctu']}:min-cu-size={1 << tools['log2_min_cu']}:max-tu-size={1 << tools['log2_max_tu']}:"
-              f"tu-intra-depth={tools['tu_intra_depth'] + 1}:strong-intra-smoothing={tools['strong_intra_smoothing']}:sao={tools['sao']}:"
-              "keyint=1:bframes=0:info=0:log-level=error")
-    stream = subprocess.run([*raw_input(width, height, 24), "-c:v", "libx265", "-preset", "medium", "-x265-params", params, "-f", "hevc", "-"],
-                            input=frame, capture_output=True, check=True).stdout
-    units = nal_units(stream)
-    own = sps_tools(next(unit for kind, unit in units if kind == SPS))
-    if own != tools:
-        raise ValueError("x265 cannot match the stream's SPS: " + ", ".join(
-            f"{name} {own.get(name)} instead of {tools.get(name)}" for name in {**tools, **own} if own.get(name) != tools.get(name)))
-    return b"".join(unit for kind, unit in units if kind == PPS or kind in IDR_SLICES) + pps
+    return writer.encode_iframe(pad_frame(frame, width, height, tools["width"], tools["height"]), **tools) + pps
 
 
-def rebuild_iframe(frame, width, height, encoder, qp, intra, sps, pps):
+def rebuild_iframe(frame, width, height, qp, intra, sps, pps):
     """
     NAL units (bytes) of the I-frame that the decoder puts in place of an Image-GS NAL unit (read_gs_unit), given the yuv420p frame of its
     render and the stream's SPS and PPS.
     """
     if intra == "lossless":
-        return lossless_iframe(frame, width, height, encoder, sps, pps)
+        return lossless_iframe(frame, width, height, sps, pps)
     return intra_slices(frame, width, height, qp)
 
 
@@ -271,12 +250,13 @@ def rgb_to_yuv(rgb):
     return yuv
 
 
-def yuv_to_png(frame, width, height, path):
+def yuv_to_rgb(frame, width, height):
     """
-    Writes a yuv420p frame as an RGB PNG with ffmpeg's default conversion (BT.601 limited range), the conversion of the study images.
+    RGB uint8 image [H, W, 3] of a yuv420p frame, by ffmpeg's default conversion (BT.601 limited range), the conversion of the study images.
     """
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}", "-i", "-",
-                    "-frames:v", "1", "-pix_fmt", "rgb24", path], input=frame, check=True)
+    rgb = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}", "-i", "-",
+                          "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], input=frame, capture_output=True, check=True).stdout
+    return np.frombuffer(rgb, np.uint8).reshape(height, width, 3)
 
 
 class Renderer:

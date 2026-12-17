@@ -3,12 +3,16 @@ Hybrid 2DGS + HEVC encoder: codes a video into one HEVC stream whose I-frames ar
 HEVC encoder, x265 or NVENC (stream format and encoder settings: hybrid/codec.py). hybrid/decode.py turns the stream into one that any HEVC
 decoder plays.
 For each GoP, Image-GS trains on its first frame (converted to RGB as the study images are) with the Image-GS options given, and the render
-of the bitstream replaces that frame in the HEVC encoder's input; the HEVC encoder then codes all frames, and each GoP's IDR slices are
-replaced by its bitstream. --qp is both the Image-GS QP and the HEVC encoder's.
+of the bitstream replaces that frame in the HEVC encoder's input; the HEVC encoder codes all frames, and each GoP's IDR slices are replaced by
+its bitstream. --qp is both the Image-GS QP and the HEVC encoder's.
+Both run at the same time: while Image-GS trains on a GoP's first frame, the HEVC encoder codes the GoP before it, on all CPUs but one core, which
+it leaves to the training. An encode thus keeps up with the video if each of the two takes at most a GoP's duration per GoP. With --live, the
+I-frames do by design: each gets a GoP's duration for everything, and the training ends when only the time for the rest (the bitstream and its
+render, by the I-frames before it and the warm-up) is left.
 Usage (repository root):
     .venv/bin/python hybrid/encode.py <input> <output.hevc> [--size WxH] [--fps 30] [--gop 30] [--frames N] [--encoder x265|nvenc]
-        [--structure lowdelay|randomaccess] [--intra lossless|qp] [--bitstreams a.rans,b.rans] [--runs DIR] [--hevc_out encoder.hevc]
-        [--hevc_only hevc.hevc] [--record encode.json]
+        [--x265_threads N] [--back_and_forth] [--structure lowdelay|randomaccess] [--intra lossless|qp] [--live] [--bitstreams a.rans,b.rans]
+        [--runs DIR] [--hevc_out encoder.hevc] [--hevc_only hevc.hevc] [--record encode.json]
         [Image-GS options, e.g. --qp 32 --realtime --cuda_graph --max_time 4]
     .venv/bin/python hybrid/encode.py media/uvg/gop/480p/Beauty_60f_step4.yuv beauty.hevc --size 854x480 --qp 32 --max_time 2
 The input is a raw yuv420p file (.yuv, with --size) or any video that ffmpeg reads. The studies take every 4th frame of the 120 fps UVG
@@ -21,19 +25,21 @@ import argparse
 import copy
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from codec import (DEFAULT_CFG, ENCODERS, GS_NAL, IDR_SLICES, INTRA, PPS, REPO, SPS, STRUCTURES, Renderer, frame_bytes,  # noqa: E402
-                   gs_unit, lossless_iframe, nal_units, nvenc_command, rgb_to_yuv, starts_picture, x265_command, x265_version, yuv_to_png)
-from main import warm_up  # noqa: E402
+from codec import (DEFAULT_CFG, ENCODERS, GS_NAL, IDR_SLICES, INTRA, NVENC_CTU, PPS, REPO, SPS, STRUCTURES, Renderer,  # noqa: E402
+                   frame_bytes, gs_unit, lossless_iframe, nal_units, nvenc_command, rgb_to_yuv, sps_tools, starts_picture, x265_command,
+                   x265_version, yuv_to_rgb)
 from model import GaussianSplatting2D  # noqa: E402
 from utils.misc_utils import load_cfg  # noqa: E402
 
@@ -53,79 +59,113 @@ def video_size(path, size):
     return int(width), int(height)
 
 
-def read_frames(path, width, height, max_frames):
+def read_frames(path, width, height, max_frames, step=1, back_and_forth=False):
     """
-    The yuv420p frames (bytes) of the video, at most max_frames of them (0: all).
+    Every step-th yuv420p frame (bytes) of the video, from the first one, among its first max_frames frames (0: all). A raw .yuv video can run
+    back and forth (without showing its first and last frames twice in a row) until it has max_frames frames.
     """
     size = frame_bytes(width, height)
     if path.endswith(".yuv"):
-        reader, stream = None, open(path, "rb")
-    else:
-        limit = ["-frames:v", str(max_frames)] if max_frames else []
-        reader = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-i", path, *limit, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
-                                  stdout=subprocess.PIPE)
-        stream = reader.stdout
-    try:
-        count = 0
-        while max_frames == 0 or count < max_frames:
-            frame = stream.read(size)
-            if len(frame) < size:
-                break
-            count += 1
-            yield frame
-    finally:
-        stream.close()
-        if reader:
+        count = os.path.getsize(path) // size
+        with open(path, "rb") as file:
+            for index in range(0, max_frames if back_and_forth else min(max_frames or count, count), step):
+                position = index % max(1, 2 * (count - 1))
+                file.seek(min(position, 2 * (count - 1) - position) * size if back_and_forth else index * size)
+                yield file.read(size)
+        return
+    limit = ["-frames:v", str(max_frames)] if max_frames else []
+    with subprocess.Popen(["ffmpeg", "-loglevel", "error", "-i", path, *limit, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+                          stdout=subprocess.PIPE) as reader:
+        try:
+            for index, frame in enumerate(iter(lambda: reader.stdout.read(size), b"")):
+                if index % step == 0 and len(frame) == size:
+                    yield frame
+        finally:
             reader.kill()
-            reader.wait()
 
 
-def train(args, png, run_dir, warm):
+def train(args, image, name, run_dir, end=0.0):
     """
-    Image-GS bitstream of the image png, trained with the given options into run_dir; first a warm-up encode if warm (real-time mode).
-    Also returns the seconds of the warm-up and the number of optimization steps.
+    Image-GS bitstream of the RGB image, trained with the given options into run_dir, the number of optimization steps, and the begin and the end
+    (perf_counter) of the training budget: args.max_time, or the time left until end if that is given.
     """
     args = copy.copy(args)
-    args.data_root, args.input_path, args.log_dir = os.path.dirname(png), os.path.basename(png), run_dir
+    args.input_path, args.log_dir = name, run_dir
+    model = GaussianSplatting2D(args, image)
     begin = perf_counter()
-    if warm:
-        warm_up(args)
-    warm_seconds = perf_counter() - begin
-    model = GaussianSplatting2D(args)
+    if end:
+        model.max_time = end - begin
+        if model.max_time <= 0.0:
+            raise RuntimeError("The GoP is too short for live encoding: the rest of the I-frame's work leaves no time for the training")
     model.optimize()
-    steps = model.step
+    steps, end = model.step, begin + model.max_time
     del model
     torch.cuda.empty_cache()
     with open(os.path.join(run_dir, f"bitstream.{args.bitstream_codec}"), "rb") as file:
-        return file.read(), warm_seconds, steps
+        return file.read(), steps, begin, end
 
 
-def hevc_encode(command, frames):
+def hevc_cpus():
     """
-    Runs the ffmpeg encode command on the yuv420p frames (an iterable of bytes); returns the number of frames.
+    The CPUs of this process without those of one core, which the HEVC encoder leaves to the training (all if there is only one core).
     """
-    proc = subprocess.Popen(command, stdin=subprocess.PIPE)
+    cores = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        topology = f"/sys/devices/system/cpu/cpu{cpu}/topology"
+        with open(f"{topology}/physical_package_id", encoding="utf-8") as package, open(f"{topology}/core_id", encoding="utf-8") as core:
+            cores.setdefault((package.read(), core.read()), set()).add(cpu)
+    return set().union(*(list(cores.values())[1:] or cores.values()))
+
+
+def hevc_encode(command, frames, cpus=None):
+    """
+    Runs the HEVC encoder's command on the yuv420p frames (an iterable of bytes); returns the number of frames. With cpus, the calling thread and
+    the encoder stay on these CPUs.
+    """
+    if cpus:
+        os.sched_setaffinity(0, cpus)  # Of this thread, which the processes that it starts inherit
     count = 0
-    for frame in frames:
-        proc.stdin.write(frame)
-        count += 1
-    proc.stdin.close()
-    if proc.wait() != 0:
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as proc:
+        for frame in frames:
+            proc.stdin.write(frame)
+            count += 1
+    if proc.returncode != 0:
         raise RuntimeError("HEVC encode failed")
     return count
+
+
+def replace_iframes(frames, gop, renders, converted, waits):
+    """
+    The yuv420p frames of the video with the first one of each GoP replaced by its render, the next RGB image of the queue renders (None if there is
+    none because the training failed). Appends the converted renders to converted, and the seconds that each took to arrive to waits.
+    """
+    for index, frame in enumerate(frames):
+        if index % gop == 0:
+            begin = perf_counter()
+            render = renders.get()
+            waits.append(perf_counter() - begin)
+            if render is None:
+                raise RuntimeError("The HEVC encoder got no render")
+            frame = rgb_to_yuv(render)
+            converted.append(frame)
+        yield frame
 
 
 def check_nvenc(frame, width, height):
     """
     Raises unless this machine has NVENC and the decoder can rebuild the I-frames of its streams: codes the yuv420p frame twice, as an I- and a
-    P-frame, replaces the I-frame as the decoder does, and decodes the result, whose first frame must equal the input.
+    P-frame, replaces the I-frame as the decoder does, and decodes the result, whose first frame must equal the input. NVENC must not pad the
+    frames further than nvenc_command does, because the decoder would not know how.
     """
     encode = subprocess.run(nvenc_command(width, height, 30, 32, 2, "lossless", "-"), input=2 * frame, capture_output=True)
     if encode.returncode != 0:
         raise RuntimeError(f"NVENC does not work on this machine: {encode.stderr.decode(errors='replace').strip()}")
     units = nal_units(encode.stdout)
     last = dict(units)
-    iframe = lossless_iframe(frame, width, height, "nvenc", last[SPS], last[PPS])
+    tools = sps_tools(last[SPS])
+    if (tools["width"], tools["height"]) != (width + -width % NVENC_CTU, height + -height % NVENC_CTU):
+        raise RuntimeError(f"This machine's NVENC pads the frames to {tools['width']}x{tools['height']}, not to CTUs of {NVENC_CTU} samples")
+    iframe = lossless_iframe(frame, width, height, last[SPS], last[PPS])
     start = next(index for index, (kind, _) in enumerate(units) if kind in IDR_SLICES)
     stream = b"".join([unit for _, unit in units[:start]] + [iframe] + [unit for kind, unit in units[start:] if kind not in IDR_SLICES])
     decode = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "hevc", "-i", "-", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], input=stream,
@@ -162,7 +202,12 @@ def main():
     parser.add_argument("--fps", type=float, default=30.0, help="Frame rate written into the stream")
     parser.add_argument("--gop", type=int, default=30, help="Frames per GoP")
     parser.add_argument("--frames", type=int, default=0, help="Code only the first frames (0: all)")
+    parser.add_argument("--back_and_forth", action="store_true", help="Run a raw .yuv input back and forth until it has --frames frames")
+    parser.add_argument("--live", action="store_true", help="Finish each I-frame within a GoP's duration, everything included: the training gets "
+                        "the time that the rest leaves, instead of --max_time (requires --realtime and --warmup)")
     parser.add_argument("--encoder", choices=ENCODERS, default="x265", help="HEVC encoder of the frames between the I-frames")
+    parser.add_argument("--x265_threads", type=int, default=0, help="Size of x265's thread pool (0: x265's default, all CPUs of the machine); "
+                        "changes its speed, not its stream")
     parser.add_argument("--structure", choices=list(STRUCTURES), default="lowdelay", help="NVENC: lowdelay only")
     parser.add_argument("--intra", choices=list(INTRA), default="lossless",
                         help="HEVC coding of the render (hybrid/codec.py); NVENC: lossless only")
@@ -180,6 +225,10 @@ def main():
         parser.error(f"--gop must be positive but got: {options.gop}")
     if options.encoder == "nvenc" and (options.structure != "lowdelay" or options.intra != "lossless"):
         parser.error("--encoder nvenc requires --structure lowdelay and --intra lossless")
+    if options.back_and_forth and not (options.frames > 0 and options.input.endswith(".yuv")):
+        parser.error("--back_and_forth requires --frames and a raw .yuv input")
+    if options.live and (options.bitstreams or not options.realtime or options.warmup <= 0.0 or options.max_steps > 0):
+        parser.error("--live requires --realtime and --warmup, and neither --bitstreams nor --max_steps")
     qp = int(options.qp)
     bitstream_paths = options.bitstreams.split(",") if options.bitstreams else None
     input_path, output_path = os.path.abspath(options.input), os.path.abspath(options.output)
@@ -192,53 +241,72 @@ def main():
     def command(intra, out):
         if options.encoder == "nvenc":
             return nvenc_command(width, height, options.fps, qp, options.gop, intra, out)
-        return x265_command(width, height, options.fps, qp, options.gop, options.structure, intra, out)
+        pools = ["--pools", str(options.x265_threads)] if options.x265_threads else []
+        return [*x265_command(width, height, options.fps, qp, options.gop, options.structure, intra, out), *pools]
+
+    def video(step=1):
+        return read_frames(input_path, width, height, options.frames, step, options.back_and_forth)
 
     x265 = x265_version() if options.encoder == "x265" else "none"
     if options.encoder == "nvenc":
-        check_nvenc(next(read_frames(input_path, width, height, 1)), width, height)
+        check_nvenc(next(video()), width, height)
     renderer = Renderer(options.device)
-    gops = []  # Per GoP: its first frame, sizes, and seconds
-    with tempfile.TemporaryDirectory() as workdir:
-        # I-frames: Image-GS bitstreams and the yuv420p frames of their renders
-        bitstreams, renders, begin = [], [], perf_counter()
-        for index, frame in enumerate(read_frames(input_path, width, height, options.frames)):
-            if index % options.gop > 0:
-                continue
-            gop = len(bitstreams)
-            start = perf_counter()
-            warm_seconds, steps = 0.0, 0
-            if bitstream_paths:
-                if gop >= len(bitstream_paths):
-                    raise ValueError(f"--bitstreams gives {len(bitstream_paths)} bitstreams, fewer than the GoPs")
-                with open(bitstream_paths[gop], "rb") as file:
-                    bitstream = file.read()
-            else:
-                png = os.path.join(workdir, f"gop-{gop:04d}.png")
-                yuv_to_png(frame, width, height, png)
-                run_dir = os.path.join(runs or workdir, f"gop-{gop:04d}")
-                bitstream, warm_seconds, steps = train(options, png, run_dir, warm=gop == 0 and options.realtime and options.warmup > 0.0)
-            trained = perf_counter()
-            render = renderer.render(bitstream)
-            if render.shape[:2] != (height, width):
-                raise ValueError(f"The bitstream of GoP {gop} is {render.shape[1]}x{render.shape[0]}, the video {width}x{height}")
-            bitstreams.append(bitstream)
-            renders.append(rgb_to_yuv(render))
-            done = perf_counter()
-            gops.append({"gop": gop, "frame": index + 1, "gs_bytes": len(bitstream), "psnr_y": psnr_y(renders[-1], frame, width, height),
-                         "steps": steps, "warmup_s": warm_seconds, "train_s": trained - start - warm_seconds, "render_s": done - trained})
-            print(f"GoP {gop} (frame {index + 1}): Image-GS {len(bitstream)} B, PSNR-Y {gops[-1]['psnr_y']:.2f} dB, {steps} steps, "
-                  f"{done - start:.1f} s", flush=True)
-        if bitstream_paths and len(bitstream_paths) != len(bitstreams):
-            raise ValueError(f"--bitstreams gives {len(bitstream_paths)} bitstreams for {len(bitstreams)} GoPs")
-        renderer.models.clear()
-        torch.cuda.empty_cache()  # NVENC needs the memory on a small GPU
-        # The HEVC encoder over all frames, with the renders as the I-frames
-        hevc_begin = perf_counter()
+    bitstreams, sources, gops = [], [], []  # Per GoP: its Image-GS bitstream, its first frame, and its record
+    renders, converted, waits = queue.Queue(), [], []  # The renders on their way to the HEVC encoder (replace_iframes)
+    duration = options.gop / options.fps
+    rest = 0.0  # Most seconds that the work after the training took for an I-frame so far
+    with tempfile.TemporaryDirectory() as workdir, ThreadPoolExecutor(1) as executor:
+        begin = perf_counter()
         hevc_stream = hevc_out or os.path.join(workdir, "encoder.hevc")
-        num_frames = hevc_encode(command(options.intra, hevc_stream),
-                                 (renders[index // options.gop] if index % options.gop == 0 else frame
-                                  for index, frame in enumerate(read_frames(input_path, width, height, options.frames))))
+        frames = replace_iframes(video(), options.gop, renders, converted, waits)
+        hevc = executor.submit(hevc_encode, command(options.intra, hevc_stream), frames, hevc_cpus())
+        try:
+            for gop, frame in enumerate(video(step=options.gop)):
+                if hevc.done():  # It failed
+                    break
+                start = perf_counter()
+                warm_seconds, steps, train_begin, train_end = 0.0, 0, start, start
+                if bitstream_paths:
+                    if gop >= len(bitstream_paths):
+                        raise ValueError(f"--bitstreams gives {len(bitstream_paths)} bitstreams, fewer than the GoPs")
+                    with open(bitstream_paths[gop], "rb") as file:
+                        bitstream = file.read()
+                else:
+                    image = yuv_to_rgb(frame, width, height)
+                    if gop == 0 and options.realtime and options.warmup > 0.0:
+                        warm_begin = perf_counter()
+                        warm_args = copy.copy(options)
+                        warm_args.max_time, warm_args.max_steps = options.warmup, 0
+                        bitstream, *_, train_end = train(warm_args, image, "warm-up", os.path.join(workdir, "warm-up"))
+                        rest = perf_counter() - train_end
+                        renderer.render(bitstream)  # The first render sets up its model
+                        render_begin = perf_counter()
+                        renderer.render(bitstream)
+                        rest += perf_counter() - render_begin
+                        warm_seconds = perf_counter() - warm_begin
+                    if gop == 0:
+                        live_begin = start + warm_seconds
+                    # Live, the GoP's first frame arrives at the begin of the GoP, and its I-frame is due at the end, also if this one starts late
+                    due = min(start + warm_seconds + duration, live_begin + (gop + 1) * duration)
+                    run_dir = os.path.join(runs or workdir, f"gop-{gop:04d}")
+                    bitstream, steps, train_begin, train_end = train(options, image, f"gop-{gop:04d}", run_dir, due - rest if options.live else 0.0)
+                render = renderer.render(bitstream)
+                if render.shape[:2] != (height, width):
+                    raise ValueError(f"The bitstream of GoP {gop} is {render.shape[1]}x{render.shape[0]}, the video {width}x{height}")
+                renders.put(render)
+                iframes_end = perf_counter()
+                rest = max(rest, iframes_end - train_end)
+                bitstreams.append(bitstream)
+                sources.append(frame)
+                gops.append({"gop": gop, "frame": gop * options.gop + 1, "gs_bytes": len(bitstream), "steps": steps, "warmup_s": warm_seconds,
+                             "training_s": train_end - train_begin, "iframe_s": iframes_end - start - warm_seconds})
+                print(f"GoP {gop} (frame {gops[-1]['frame']}): Image-GS {len(bitstream)} B, {steps} steps in {gops[-1]['training_s']:.2f} s, "
+                      f"{gops[-1]['iframe_s']:.2f} s in total", flush=True)
+            if bitstream_paths and len(bitstream_paths) != len(bitstreams):
+                raise ValueError(f"--bitstreams gives {len(bitstream_paths)} bitstreams for {len(bitstreams)} GoPs")
+        finally:
+            renders.put(None)  # Ends the HEVC encoder if the training failed
+        num_frames = hevc.result()
         # Each I-frame's IDR slices replaced by its bitstream
         mux_begin = perf_counter()
         with open(hevc_stream, "rb") as file:
@@ -261,20 +329,23 @@ def main():
         with open(output_path, "wb") as file:
             file.write(b"".join(out))
         end = perf_counter()
+    for record, source, render in zip(gops, sources, converted):
+        record["psnr_y"] = psnr_y(render, source, width, height)
     total = sum(len(unit) for unit in out)
     gs_bytes = sum(len(bitstream) for bitstream in bitstreams)
     kbps = 8.0 * total * options.fps / num_frames / 1000.0
     print(f"{output_path}: {num_frames} frames in {len(bitstreams)} GoPs, {total} B ({kbps:.1f} kbps at {options.fps:g} fps): Image-GS "
           f"I-frames {gs_bytes} B ({options.encoder}'s {idr_bytes} B), other frames and NAL headers {total - gs_bytes} B; {end - begin:.1f} s",
           flush=True)
-    record = {"input": input_path, "output": output_path, "width": width, "height": height, "frames": num_frames, "fps": options.fps,
-              "gop": options.gop, "qp": qp, "encoder": options.encoder, "structure": options.structure, "intra": options.intra,
-              "max_time": options.max_time, "realtime": options.realtime, "cuda_graph": options.cuda_graph, "bytes": total, "gs_bytes": gs_bytes,
-              f"{options.encoder}_idr_bytes": idr_bytes, "gops": gops, "iframes_s": hevc_begin - begin,
-              f"{options.encoder}_s": mux_begin - hevc_begin, "mux_s": end - mux_begin, "total_s": end - begin}
+    record = {"input": input_path, "output": output_path, "width": width, "height": height, "frames": num_frames,
+              "back_and_forth": options.back_and_forth, "fps": options.fps, "gop": options.gop, "qp": qp, "encoder": options.encoder,
+              "x265_threads": options.x265_threads, "structure": options.structure, "intra": options.intra, "max_time": options.max_time,
+              "live": options.live, "realtime": options.realtime, "cuda_graph": options.cuda_graph, "bytes": total, "gs_bytes": gs_bytes,
+              f"{options.encoder}_idr_bytes": idr_bytes, "gops": gops, "iframes_s": iframes_end - begin,
+              f"{options.encoder}_s": mux_begin - begin - sum(waits), "mux_s": end - mux_begin, "total_s": end - begin}
     if hevc_only:
         only_begin = perf_counter()
-        hevc_encode(command("qp", hevc_only), read_frames(input_path, width, height, options.frames))
+        hevc_encode(command("qp", hevc_only), video())
         record.update(hevc_only=hevc_only, hevc_only_bytes=os.path.getsize(hevc_only), hevc_only_s=perf_counter() - only_begin)
         print(f"{hevc_only}: HEVC only, {record['hevc_only_bytes']} B; {record['hevc_only_s']:.1f} s", flush=True)
     if record_path:

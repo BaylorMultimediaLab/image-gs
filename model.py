@@ -57,6 +57,7 @@ from utils.image_utils import (
     get_grid,
     get_psnr,
     load_images,
+    normalize_image,
     save_error_maps,
     save_image,
     separate_image_channels,
@@ -109,14 +110,17 @@ def get_geometry_steps(args):
 class GaussianSplatting2D(nn.Module):
     isect_capacity_ratio = 2.0  # Tile intersection buffers of CUDA graphs, relative to the number at capture time
 
-    def __init__(self, args):
+    def __init__(self, args, image=None):
+        """
+        A model of the image args.input_path, or of the given one (an RGB array [H, W, 3]), whose name args.input_path then is.
+        """
         super(GaussianSplatting2D, self).__init__()
         self.evaluate = args.eval
         set_random_seed(seed=args.seed)
         self.device = args.device
         self.dtype = torch.float32
         self._init_logging(args)
-        self._init_target(args)
+        self._init_target(args, image)
         self._init_qp(args)
         self._init_color_space(args)
         self._init_bit_precision(args)
@@ -173,9 +177,9 @@ class GaussianSplatting2D(nn.Module):
         self.worklog.info(f"Start {action} {target} for '{args.input_path}'")
         self.worklog.info("***********************************************")
 
-    def _init_target(self, args):
+    def _init_target(self, args, image):
         self.block_h, self.block_w = 16, 16  # Warning: Must match hardcoded value in CUDA kernel, modify with caution
-        self._load_target_images(path=os.path.join(args.data_root, args.input_path))
+        self._load_target_images(os.path.join(args.data_root, args.input_path), image)
         self.num_pixels = self.img_h * self.img_w
         if not self.evaluate and not self.realtime:
             path = f"{self.log_dir}/gt_res-{self.img_h:d}x{self.img_w:d}"
@@ -234,8 +238,12 @@ class GaussianSplatting2D(nn.Module):
         if not self.evaluate:
             save_cfg(path=f"{self.log_dir}/cfg_train.yaml", args=args)  # Record the derived settings
 
-    def _load_target_images(self, path):
-        self.gt_images, self.input_channels, self.image_fnames, self.bit_depths = load_images(load_path=path)
+    def _load_target_images(self, path, image):
+        if image is None:
+            self.gt_images, self.input_channels, self.image_fnames, self.bit_depths = load_images(load_path=path)
+        else:
+            self.gt_images, channels, bit_depth = normalize_image(image)
+            self.input_channels, self.image_fnames, self.bit_depths = [channels], [os.path.splitext(os.path.basename(path))[0]], [bit_depth]
         # Contiguous, so that the losses read them directly (a channel-first view of the loaded [H, W, C] data costs strided kernels and
         # copies every step)
         self.gt_images = torch.from_numpy(self.gt_images).to(dtype=self.dtype, device=self.device).contiguous()
