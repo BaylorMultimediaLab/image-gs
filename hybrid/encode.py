@@ -8,11 +8,13 @@ its bitstream. --qp is both the Image-GS QP and the HEVC encoder's.
 Both run at the same time: while Image-GS trains on a GoP's first frame, the HEVC encoder codes the GoP before it, on all CPUs but one core, which
 it leaves to the training. An encode thus keeps up with the video if each of the two takes at most a GoP's duration per GoP. With --live, the
 I-frames do by design: each gets a GoP's duration for everything, and the training ends when only the time for the rest (the bitstream and its
-render, by the I-frames before it and the warm-up) is left.
+render, by the I-frames before it and the warm-up) is left. Live, the frames also reach the HEVC encoder as a camera gives them, from the begin
+of the first GoP (after the warm-up) on, and the record has the latency of each frame: from its capture until its last byte leaves the HEVC
+encoder. That of the HEVC-only encode (--hevc_only) comes from a second encode with the frames as the camera gives them.
 Usage (repository root):
     .venv/bin/python hybrid/encode.py <input> <output.hevc> [--size WxH] [--fps 30] [--gop 30] [--frames N] [--encoder x265|nvenc]
-        [--x265_threads N] [--back_and_forth] [--structure lowdelay|randomaccess] [--intra lossless|qp] [--live] [--bitstreams a.rans,b.rans]
-        [--runs DIR] [--hevc_out encoder.hevc] [--hevc_only hevc.hevc] [--record encode.json]
+        [--x265_threads N] [--x265_preset P] [--nvenc_preset P] [--back_and_forth] [--structure lowdelay|randomaccess] [--intra lossless|qp] [--live]
+        [--bitstreams a.rans,b.rans] [--runs DIR] [--hevc_out encoder.hevc] [--hevc_only hevc.hevc] [--record encode.json]
         [Image-GS options, e.g. --qp 32 --realtime --cuda_graph --max_time 4]
     .venv/bin/python hybrid/encode.py media/uvg/gop/480p/Beauty_60f_step4.yuv beauty.hevc --size 854x480 --qp 32 --max_time 2
 The input is a raw yuv420p file (.yuv, with --size) or any video that ffmpeg reads. The studies take every 4th frame of the 120 fps UVG
@@ -30,16 +32,20 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from time import perf_counter
 
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from codec import (DEFAULT_CFG, ENCODERS, GS_NAL, IDR_SLICES, INTRA, NVENC_CTU, PPS, REPO, SPS, STRUCTURES, Renderer,  # noqa: E402
-                   frame_bytes, gs_unit, lossless_iframe, nal_units, nvenc_command, rgb_to_yuv, sps_tools, starts_picture, x265_command,
-                   x265_version, yuv_to_rgb)
+from codec import (DEFAULT_CFG, ENCODERS, GS_NAL, IDR_SLICES, INTRA, NVENC_CTU, NVENC_PRESETS, PPS, REPO, SPS, STRUCTURES, X265_PRESETS,  # noqa: E402
+                   Renderer, frame_bytes, gs_unit, lossless_iframe, nal_units, nvenc_command, rgb_to_yuv, sps_tools, starts_picture,
+                   x265_command, x265_version, yuv_to_rgb)
 from model import GaussianSplatting2D  # noqa: E402
 from utils.misc_utils import load_cfg  # noqa: E402
 
@@ -117,21 +123,81 @@ def hevc_cpus():
     return set().union(*(list(cores.values())[1:] or cores.values()))
 
 
-def hevc_encode(command, frames, cpus=None):
+def read_stream(pipe, out, arrivals):
     """
-    Runs the HEVC encoder's command on the yuv420p frames (an iterable of bytes); returns the number of frames. With cpus, the calling thread and
-    the encoder stay on these CPUs.
+    Writes what the pipe gives to the file out until the pipe ends, and appends to arrivals when (perf_counter) each part came and the size of the
+    stream with it.
+    """
+    size = 0
+    with open(out, "wb") as file:
+        for part in iter(lambda: pipe.read1(1 << 20), b""):
+            size += len(part)
+            arrivals.append((perf_counter(), size))
+            file.write(part)
+
+
+def picture_ends(stream):
+    """
+    The offset in the Annex B stream after each picture's last slice, in coding order.
+    """
+    ends, offset = [], 0
+    for kind, unit in nal_units(stream):
+        offset += len(unit)
+        if kind < 32:  # A slice
+            if starts_picture(unit):
+                ends.append(offset)
+            else:
+                ends[-1] = offset
+    return ends
+
+
+def hevc_encode(command, frames, out, cpus=None):
+    """
+    Runs the HEVC encoder's command, which writes its stream to stdout, on the yuv420p frames (an iterable of bytes), into the file out. Returns
+    the number of frames and when (perf_counter) the last byte of each picture left the encoder, in coding order (stdbuf: x265 writes each
+    picture right away). With cpus, the calling thread, the encoder, and the thread that reads the stream stay on these CPUs.
     """
     if cpus:
-        os.sched_setaffinity(0, cpus)  # Of this thread, which the processes that it starts inherit
-    count = 0
-    with subprocess.Popen(command, stdin=subprocess.PIPE) as proc:
-        for frame in frames:
-            proc.stdin.write(frame)
-            count += 1
+        os.sched_setaffinity(0, cpus)  # Of this thread, which the processes and threads that it starts inherit
+    count, arrivals = 0, []
+    with subprocess.Popen(["stdbuf", "-o0", *command], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        reader = threading.Thread(target=read_stream, args=(proc.stdout, out, arrivals))
+        reader.start()
+        try:
+            for frame in frames:
+                proc.stdin.write(frame)
+                count += 1
+        finally:
+            with suppress(BrokenPipeError):
+                proc.stdin.close()
+            reader.join()
     if proc.returncode != 0:
         raise RuntimeError("HEVC encode failed")
-    return count
+    with open(out, "rb") as file:
+        sizes = [size for _, size in arrivals]
+        return count, [arrivals[bisect_left(sizes, end)][0] for end in picture_ends(file.read())]
+
+
+def paced(frames, begin, fps, waits):
+    """
+    The frames as a camera gives them: frame i no earlier than begin() + i / fps (perf_counter). Appends the seconds that each waited to waits.
+    """
+    for index, frame in enumerate(frames):
+        delay = begin() + index / fps - perf_counter()
+        if delay > 0.0:
+            time.sleep(delay)
+            waits.append(delay)
+        yield frame
+
+
+def latencies(out_times, begin, fps, gop):
+    """
+    Seconds from the capture of each frame (frame i at begin + i / fps) until it left the encoder (out_times, in coding order, which is the
+    display order of the low-delay structure), and their median and maximum after the first GoP (without the encoder's start-up).
+    """
+    seconds = [round(out - begin - index / fps, 4) for index, out in enumerate(out_times)]
+    steady = sorted(seconds[gop:] or seconds)
+    return seconds, steady[len(steady) // 2], steady[-1]
 
 
 def replace_iframes(frames, gop, renders, converted, waits):
@@ -151,13 +217,13 @@ def replace_iframes(frames, gop, renders, converted, waits):
         yield frame
 
 
-def check_nvenc(frame, width, height):
+def check_nvenc(frame, width, height, preset):
     """
     Raises unless this machine has NVENC and the decoder can rebuild the I-frames of its streams: codes the yuv420p frame twice, as an I- and a
     P-frame, replaces the I-frame as the decoder does, and decodes the result, whose first frame must equal the input. NVENC must not pad the
     frames further than nvenc_command does, because the decoder would not know how.
     """
-    encode = subprocess.run(nvenc_command(width, height, 30, 32, 2, "lossless", "-"), input=2 * frame, capture_output=True)
+    encode = subprocess.run(nvenc_command(width, height, 30, 32, 2, "lossless", "-", preset), input=2 * frame, capture_output=True)
     if encode.returncode != 0:
         raise RuntimeError(f"NVENC does not work on this machine: {encode.stderr.decode(errors='replace').strip()}")
     units = nal_units(encode.stdout)
@@ -208,6 +274,9 @@ def main():
     parser.add_argument("--encoder", choices=ENCODERS, default="x265", help="HEVC encoder of the frames between the I-frames")
     parser.add_argument("--x265_threads", type=int, default=0, help="Size of x265's thread pool (0: x265's default, all CPUs of the machine); "
                         "changes its speed, not its stream")
+    parser.add_argument("--x265_preset", choices=X265_PRESETS, default="medium", help="x265's preset, also of --hevc_only (requires --intra "
+                        "lossless unless medium, which the decoder of --intra qp assumes)")
+    parser.add_argument("--nvenc_preset", choices=NVENC_PRESETS, default="p4", help="NVENC's preset (p1 fastest, p7 slowest), also of --hevc_only")
     parser.add_argument("--structure", choices=list(STRUCTURES), default="lowdelay", help="NVENC: lowdelay only")
     parser.add_argument("--intra", choices=list(INTRA), default="lossless",
                         help="HEVC coding of the render (hybrid/codec.py); NVENC: lossless only")
@@ -225,6 +294,10 @@ def main():
         parser.error(f"--gop must be positive but got: {options.gop}")
     if options.encoder == "nvenc" and (options.structure != "lowdelay" or options.intra != "lossless"):
         parser.error("--encoder nvenc requires --structure lowdelay and --intra lossless")
+    if options.x265_preset != "medium" and (options.encoder != "x265" or options.intra != "lossless"):
+        parser.error("--x265_preset requires --encoder x265 and --intra lossless")
+    if options.nvenc_preset != "p4" and options.encoder != "nvenc":
+        parser.error("--nvenc_preset requires --encoder nvenc")
     if options.back_and_forth and not (options.frames > 0 and options.input.endswith(".yuv")):
         parser.error("--back_and_forth requires --frames and a raw .yuv input")
     if options.live and (options.bitstreams or not options.realtime or options.warmup <= 0.0 or options.max_steps > 0):
@@ -240,26 +313,29 @@ def main():
 
     def command(intra, out):
         if options.encoder == "nvenc":
-            return nvenc_command(width, height, options.fps, qp, options.gop, intra, out)
+            return nvenc_command(width, height, options.fps, qp, options.gop, intra, out, options.nvenc_preset)
         pools = ["--pools", str(options.x265_threads)] if options.x265_threads else []
-        return [*x265_command(width, height, options.fps, qp, options.gop, options.structure, intra, out), *pools]
+        return [*x265_command(width, height, options.fps, qp, options.gop, options.structure, intra, out, options.x265_preset), *pools]
 
     def video(step=1):
         return read_frames(input_path, width, height, options.frames, step, options.back_and_forth)
 
     x265 = x265_version() if options.encoder == "x265" else "none"
     if options.encoder == "nvenc":
-        check_nvenc(next(video()), width, height)
+        check_nvenc(next(video()), width, height, options.nvenc_preset)
     renderer = Renderer(options.device)
     bitstreams, sources, gops = [], [], []  # Per GoP: its Image-GS bitstream, its first frame, and its record
     renders, converted, waits = queue.Queue(), [], []  # The renders on their way to the HEVC encoder (replace_iframes)
+    capture = {}  # "begin": when (perf_counter) the camera gives the first frame, live
     duration = options.gop / options.fps
     rest = 0.0  # Most seconds that the work after the training took for an I-frame so far
     with tempfile.TemporaryDirectory() as workdir, ThreadPoolExecutor(1) as executor:
         begin = perf_counter()
         hevc_stream = hevc_out or os.path.join(workdir, "encoder.hevc")
         frames = replace_iframes(video(), options.gop, renders, converted, waits)
-        hevc = executor.submit(hevc_encode, command(options.intra, hevc_stream), frames, hevc_cpus())
+        if options.live:
+            frames = paced(frames, lambda: capture["begin"], options.fps, waits)  # Set before the first render arrives
+        hevc = executor.submit(hevc_encode, command(options.intra, "-"), frames, hevc_stream, hevc_cpus())
         try:
             for gop, frame in enumerate(video(step=options.gop)):
                 if hevc.done():  # It failed
@@ -285,9 +361,9 @@ def main():
                         rest += perf_counter() - render_begin
                         warm_seconds = perf_counter() - warm_begin
                     if gop == 0:
-                        live_begin = start + warm_seconds
+                        capture["begin"] = start + warm_seconds
                     # Live, the GoP's first frame arrives at the begin of the GoP, and its I-frame is due at the end, also if this one starts late
-                    due = min(start + warm_seconds + duration, live_begin + (gop + 1) * duration)
+                    due = min(start + warm_seconds + duration, capture["begin"] + (gop + 1) * duration)
                     run_dir = os.path.join(runs or workdir, f"gop-{gop:04d}")
                     bitstream, steps, train_begin, train_end = train(options, image, f"gop-{gop:04d}", run_dir, due - rest if options.live else 0.0)
                 render = renderer.render(bitstream)
@@ -306,7 +382,7 @@ def main():
                 raise ValueError(f"--bitstreams gives {len(bitstream_paths)} bitstreams for {len(bitstreams)} GoPs")
         finally:
             renders.put(None)  # Ends the HEVC encoder if the training failed
-        num_frames = hevc.result()
+        num_frames, out_times = hevc.result()
         # Each I-frame's IDR slices replaced by its bitstream
         mux_begin = perf_counter()
         with open(hevc_stream, "rb") as file:
@@ -339,15 +415,30 @@ def main():
           flush=True)
     record = {"input": input_path, "output": output_path, "width": width, "height": height, "frames": num_frames,
               "back_and_forth": options.back_and_forth, "fps": options.fps, "gop": options.gop, "qp": qp, "encoder": options.encoder,
-              "x265_threads": options.x265_threads, "structure": options.structure, "intra": options.intra, "max_time": options.max_time,
+              "x265_threads": options.x265_threads, "x265_preset": options.x265_preset,
+              "nvenc_preset": options.nvenc_preset,
+              "structure": options.structure, "intra": options.intra, "max_time": options.max_time,
               "live": options.live, "realtime": options.realtime, "cuda_graph": options.cuda_graph, "bytes": total, "gs_bytes": gs_bytes,
               f"{options.encoder}_idr_bytes": idr_bytes, "gops": gops, "iframes_s": iframes_end - begin,
               f"{options.encoder}_s": mux_begin - begin - sum(waits), "mux_s": end - mux_begin, "total_s": end - begin}
+    live = options.live and options.structure == "lowdelay"  # Latencies need the display order
+    if live:
+        record["latency_s"], median, most = latencies(out_times, capture["begin"], options.fps, options.gop)
+        record.update(latency_median_s=median, latency_max_s=most)
+        print(f"Latency after the first GoP: {median:.2f} s median, {most:.2f} s at most", flush=True)
     if hevc_only:
         only_begin = perf_counter()
-        hevc_encode(command("qp", hevc_only), video())
+        hevc_encode(command("qp", "-"), video(), hevc_only)
         record.update(hevc_only=hevc_only, hevc_only_bytes=os.path.getsize(hevc_only), hevc_only_s=perf_counter() - only_begin)
         print(f"{hevc_only}: HEVC only, {record['hevc_only_bytes']} B; {record['hevc_only_s']:.1f} s", flush=True)
+        if live:
+            with tempfile.TemporaryDirectory() as workdir:
+                capture_begin = perf_counter()
+                frames = paced(video(), lambda: capture_begin, options.fps, [])
+                _, out_times = hevc_encode(command("qp", "-"), frames, os.path.join(workdir, "paced.hevc"))
+            record["hevc_only_latency_s"], median, most = latencies(out_times, capture_begin, options.fps, options.gop)
+            record.update(hevc_only_latency_median_s=median, hevc_only_latency_max_s=most)
+            print(f"HEVC only, latency after the first GoP: {median:.2f} s median, {most:.2f} s at most", flush=True)
     if record_path:
         record.update(machine(x265))
         with open(record_path, "w", encoding="utf-8") as file:

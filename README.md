@@ -269,15 +269,17 @@ GoP and nowhere else, and without SEI messages.
 | `--fps` | `30` | Frame rate written into the stream |
 | `--frames` | `0` | Code only the first frames (`0`: all) |
 | `--back_and_forth` | off | Run a raw `.yuv` input back and forth until it has `--frames` frames |
-| `--live` | off | Finish each I-frame within a GoP's duration, everything included: the training gets the time that the rest leaves, instead of `--max_time`; requires `--realtime` and `--warmup` |
+| `--live` | off | Finish each I-frame within a GoP's duration, everything included: the training gets the time that the rest leaves, instead of `--max_time`; requires `--realtime` and `--warmup`. The frames reach the HEVC encoder at the frame rate, as from a camera, and the record has each frame's latency (capture to its last byte out of the encoder), also of a second, paced HEVC-only encode |
 | `--encoder` | `x265` | HEVC encoder of the frames between the I-frames: `x265` or `nvenc` |
 | `--x265_threads` | `0` | Size of x265's thread pool (`0`: x265's default, all CPUs of the machine); changes its speed, not its stream |
+| `--x265_preset` | `medium` | x265's preset, also of `--hevc_only`: `ultrafast` to `medium` (others than `medium` with `--intra lossless` only) |
+| `--nvenc_preset` | `p4` | NVENC's preset, `p1` (fastest) to `p7` (slowest), also of `--hevc_only` |
 | `--structure` | `lowdelay` | `lowdelay` (P-frames only) or `randomaccess` (x265's default B-frames; not with NVENC) |
 | `--intra` | `lossless` | `lossless`: lossless I-frames (NVENC: QP 0), so that the other frames predict from (nearly) the render itself; `qp`: x265's usual I-frame QP (QP − 3; not with NVENC), which the decoder repeats with the patched x265 |
 | `--bitstreams` | | Comma-separated existing Image-GS bitstreams, one per GoP, instead of training |
 | `--runs` | | Directory for the Image-GS runs of the I-frames (default: temporary) |
 | `--hevc_out` | | Also write the HEVC encoder's stream, with its own I-frames of the renders |
 | `--hevc_only` | | Also encode the video with the HEVC encoder alone (same settings, its own I-frames at QP − 3) into this file, timed like the hybrid encode |
-| `--record` | | Write the sizes, the timings (per GoP: warm-up, training, the whole I-frame; HEVC encoder without its waiting for I-frames; mux), and the machine (GPU, driver, CPU, ffmpeg, x265) to this JSON file |
+| `--record` | | Write the sizes, the timings (per GoP: warm-up, training, the whole I-frame; HEVC encoder without its waiting for I-frames; mux; with `--live`, the latency of each frame and its median and maximum after the first GoP), and the machine (GPU, driver, CPU, ffmpeg, x265) to this JSON file |
 
 All Image-GS options of `main.py` apply to the I-frames (e.g., `--max_time`, `--realtime`, `--prune_max_interval`).

@@ -1,8 +1,9 @@
 /*
  * Lossless HEVC I-frame of a yuv420p frame, for the hybrid decoder (hybrid/codec.py): the picture from which the P-frames of a stream predict.
  * Its size does not matter, because it is never sent, so it does without an encoder's search: all coding units have the minimum size of the
- * stream's SPS and 8x8 luma transform blocks, each coding unit uses the best of three intra modes (DC, horizontal, vertical) by the sum of
- * absolute differences, and the prediction residuals are coded as they are (cu_transquant_bypass_flag). The decoded neighbors from which a
+ * stream's SPS (8x8 or 16x16) and 8x8 luma transform blocks, or 16x16 ones if the SPS does not let a 16x16 unit split its transform (x265's
+ * preset ultrafast), each coding unit uses the best of three intra modes (DC, horizontal, vertical) by the sum of absolute differences, and
+ * the prediction residuals are coded as they are (cu_transquant_bypass_flag). The decoded neighbors from which a
  * block predicts are the samples of the frame itself, since the coding is lossless. Independent slices of whole CTU rows are coded in parallel.
  * Section numbers refer to the HEVC specification (ITU-T H.265).
  * Build: pip install compress/csrc --no-build-isolation (from the repository root)
@@ -30,7 +31,7 @@ namespace {
 
 constexpr int MAX_SLICES = 8;  // Within the limit of every level
 constexpr int INIT_QP = 26;    // Of the slices: sets only the initial state of the contexts
-constexpr int LOG2_TU = 3;     // Luma transform blocks; their chroma blocks are 4x4
+constexpr int LOG2_TU = 3;     // Luma transform blocks where the SPS allows them; their chroma blocks are 4x4
 constexpr int NAL_IDR = 19, NAL_PPS = 34;
 constexpr int DC = 1, HORIZONTAL = 10, VERTICAL = 26;  // Intra prediction modes
 constexpr std::array<int, 3> MODES = {DC, HORIZONTAL, VERTICAL};
@@ -224,7 +225,7 @@ struct Position {
     uint8_t x, y;
 };
 
-// Coefficient order of a 4x4 sub-block, and sub-block order of an 8x8 block, per scan (6.5.3 to 6.5.5)
+// Coefficient order of a 4x4 sub-block (and sub-block order of a 16x16 block), and sub-block order of an 8x8 block, per scan (6.5.3 to 6.5.5)
 constexpr Position SCAN_4X4[3][16] = {
     {{0, 0}, {0, 1}, {1, 0}, {0, 2}, {1, 1}, {2, 0}, {0, 3}, {1, 2}, {2, 1}, {3, 0}, {1, 3}, {2, 2}, {3, 1}, {2, 3}, {3, 2}, {3, 3}},
     {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {0, 1}, {1, 1}, {2, 1}, {3, 1}, {0, 2}, {1, 2}, {2, 2}, {3, 2}, {0, 3}, {1, 3}, {2, 3}, {3, 3}},
@@ -239,9 +240,9 @@ constexpr uint8_t SIG_CONTEXT[4][16] = {{2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 
                                         {2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0},
                                         {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}};
 
-// Prefix of last_sig_coeff_x_prefix or last_sig_coeff_y_prefix for a position below 8; above 3, one suffix bit follows
+// last_sig_coeff_x_prefix or last_sig_coeff_y_prefix of a position below 16; above 3, (prefix >> 1) - 1 suffix bits follow
 int last_prefix(int position) {
-    return position < 4 ? position : 4 + (position - 4) / 2;
+    return position < 4 ? position : position < 8 ? 4 + (position - 4) / 2 : 6 + (position - 8) / 4;
 }
 
 void encode_last_prefix(ArithmeticCoder& coder, int first_context, int log2_size, bool chroma, int prefix) {
@@ -272,15 +273,17 @@ void encode_remaining(ArithmeticCoder& coder, uint32_t value, int rice) {
     coder.encode_bypass(value, length);
 }
 
-// residual_coding (7.3.8.11) of a block of 4x4 (log2_size 2) or 8x8 (3) residuals, at least one of them nonzero
+// residual_coding (7.3.8.11) of a block of 4x4 (log2_size 2) to 16x16 (4) residuals, at least one of them nonzero; 16x16 blocks have the
+// diagonal scan
 void encode_residual(ArithmeticCoder& coder, const int16_t* residual, int log2_size, Scan scan, bool chroma) {
-    const int size = 1 << log2_size, num_blocks = log2_size == 3 ? 4 : 1;
-    int16_t levels[4][16];
-    uint32_t significant[4] = {};  // One bit per scan position
-    bool coded[2][2] = {};         // By row and column
+    const int size = 1 << log2_size, side = size / 4, num_blocks = side * side;  // Sub-blocks of 4x4
+    const Position* block_scan = log2_size == 4 ? SCAN_4X4[scan] : SCAN_2X2[scan];
+    int16_t levels[16][16];
+    uint32_t significant[16] = {};  // One bit per scan position
+    bool coded[4][4] = {};          // By row and column
     int last_block = 0;
     for (int block = 0; block < num_blocks; ++block) {
-        const auto [block_x, block_y] = SCAN_2X2[scan][block];
+        const auto [block_x, block_y] = block_scan[block];
         const int16_t* corner = residual + 4 * (block_y * size + block_x);
         for (int i = 0; i < 16; ++i) {
             levels[block][i] = corner[SCAN_4X4[scan][i].y * size + SCAN_4X4[scan][i].x];
@@ -293,23 +296,25 @@ void encode_residual(ArithmeticCoder& coder, const int16_t* residual, int log2_s
     }
     const int last_index = 31 - __builtin_clz(significant[last_block]);
 
-    int last_x = 4 * SCAN_2X2[scan][last_block].x + SCAN_4X4[scan][last_index].x;
-    int last_y = 4 * SCAN_2X2[scan][last_block].y + SCAN_4X4[scan][last_index].y;
+    int last_x = 4 * block_scan[last_block].x + SCAN_4X4[scan][last_index].x;
+    int last_y = 4 * block_scan[last_block].y + SCAN_4X4[scan][last_index].y;
     if (scan == COLUMNS) {
         std::swap(last_x, last_y);
     }
     encode_last_prefix(coder, LAST_X, log2_size, chroma, last_prefix(last_x));
     encode_last_prefix(coder, LAST_Y, log2_size, chroma, last_prefix(last_y));
     for (const int position : {last_x, last_y}) {
-        if (position > 3) {
-            coder.encode_bypass(position & 1, 1);
+        const int prefix = last_prefix(position), length = (prefix >> 1) - 1;
+        if (prefix > 3) {
+            coder.encode_bypass(position - ((2 + (prefix & 1)) << length), length);
         }
     }
 
     int greater1_context = 1;
     for (int block = last_block; block >= 0; --block) {
-        const auto [block_x, block_y] = SCAN_2X2[scan][block];
-        const int neighbors = (block_x == 0 && coded[block_y][1] ? 1 : 0) | (block_y == 0 && coded[1][block_x] ? 2 : 0);
+        const auto [block_x, block_y] = block_scan[block];
+        const bool right = block_x + 1 < side && coded[block_y][block_x + 1], below = block_y + 1 < side && coded[block_y + 1][block_x];
+        const int neighbors = right | below << 1;
         bool infer_first = false;  // The first coefficient is significant if no other one of the coded sub-block is
         if (block < last_block && block > 0) {
             coder.encode(CODED_SUB_BLOCK + (neighbors != 0) + (chroma ? 2 : 0), significant[block] != 0);
@@ -327,7 +332,8 @@ void encode_residual(ArithmeticCoder& coder, const int16_t* residual, int log2_s
             if (log2_size == 2) {
                 context += SIG_CONTEXT_4X4[at];
             } else if (block > 0 || i > 0) {
-                context += SIG_CONTEXT[neighbors][at] + (chroma ? 9 : (block > 0 ? 3 : 0) + (scan == DIAGONAL ? 9 : 15));
+                context += SIG_CONTEXT[neighbors][at] + (chroma ? (log2_size == 3 ? 9 : 12)
+                                                                  : (block > 0 ? 3 : 0) + (log2_size == 3 ? (scan == DIAGONAL ? 9 : 15) : 21));
             }
             const bool is_significant = (significant[block] >> i) & 1;
             coder.encode(context, is_significant);
@@ -487,21 +493,26 @@ private:
         }
     }
 
-    // coding_unit: 2Nx2N, with one 8x8 transform block, or four if it is 16x16
+    // coding_unit: 2Nx2N, with one transform block of its size, or four of 8x8 if it is 16x16 and the SPS allows (or forces) the split
     void encode_unit(int x, int y) {
-        const int log2_size = frame_.log2_min_cu, num_blocks = log2_size > LOG2_TU ? 4 : 1;
-        alignas(32) int16_t luma[MODES.size()][4][64], chroma[2][4][16];
+        const int log2_size = frame_.log2_min_cu;
+        const bool split = log2_size > LOG2_TU && (log2_size > frame_.log2_max_tu || (frame_.tu_intra_depth > 0 && log2_size > frame_.log2_min_tu));
+        const int log2_tu = split ? LOG2_TU : log2_size, tu = 1 << log2_tu, num_blocks = split ? 4 : 1;
+        alignas(32) int16_t luma[MODES.size()][256], chroma[2][64];  // The transform blocks one after another
         int costs[MODES.size()] = {};
         for (int block = 0; block < num_blocks; ++block) {
-            const int block_x = x + 8 * (block & 1), block_y = y + 8 * (block >> 1);
+            const int block_x = x + tu * (block & 1), block_y = y + tu * (block >> 1);
+            const uint8_t* samples = frame_.planes[0] + block_y * frame_.width + block_x;
             for (size_t i = 0; i < MODES.size(); ++i) {
-                costs[i] += predict<8>(frame_.planes[0] + block_y * frame_.width + block_x, frame_.width, block_x > 0, block_y > top_, MODES[i],
-                                       true, luma[i][block]);
+                int16_t* residual = luma[i] + block * tu * tu;
+                costs[i] += log2_tu == LOG2_TU ? predict<8>(samples, frame_.width, block_x > 0, block_y > top_, MODES[i], true, residual)
+                                               : predict<16>(samples, frame_.width, block_x > 0, block_y > top_, MODES[i], true, residual);
             }
         }
         const size_t best = std::min_element(costs, costs + MODES.size()) - costs;
         const int mode = MODES[best];
-        const Scan scan = mode == HORIZONTAL ? COLUMNS : mode == VERTICAL ? ROWS : DIAGONAL;
+        // The scan of 8x8 luma and 4x4 chroma blocks depends on the mode, that of larger ones does not (7.4.9.11)
+        const Scan scan = log2_tu > LOG2_TU ? DIAGONAL : mode == HORIZONTAL ? COLUMNS : mode == VERTICAL ? ROWS : DIAGONAL;
 
         coder_.encode(BYPASS_FLAG, true);
         coder_.encode(PART_MODE, true);
@@ -510,20 +521,22 @@ private:
 
         // transform_tree: the coded block flags of the chroma blocks, first for the unit, then for each of four transform blocks
         bool coded[2][4], any_coded[2] = {};
-        const int stride = frame_.width / 2;
+        const int stride = frame_.width / 2, chroma_tu = tu / 2;
         for (int plane = 0; plane < 2; ++plane) {
             for (int block = 0; block < num_blocks; ++block) {
-                const int block_x = x / 2 + 4 * (block & 1), block_y = y / 2 + 4 * (block >> 1);
-                coded[plane][block] = predict<4>(frame_.planes[plane + 1] + block_y * stride + block_x, stride, block_x > 0, block_y > top_ / 2,
-                                                 mode, false, chroma[plane][block]) > 0;
+                const int block_x = x / 2 + chroma_tu * (block & 1), block_y = y / 2 + chroma_tu * (block >> 1);
+                const uint8_t* samples = frame_.planes[plane + 1] + block_y * stride + block_x;
+                int16_t* residual = chroma[plane] + block * chroma_tu * chroma_tu;
+                coded[plane][block] = (chroma_tu == 4 ? predict<4>(samples, stride, block_x > 0, block_y > top_ / 2, mode, false, residual)
+                                                      : predict<8>(samples, stride, block_x > 0, block_y > top_ / 2, mode, false, residual)) > 0;
                 any_coded[plane] |= coded[plane][block];
             }
         }
-        encode_split(log2_size, 0, num_blocks == 4);
+        encode_split(log2_size, 0, split);
         coder_.encode(CBF_CHROMA, any_coded[0]);
         coder_.encode(CBF_CHROMA, any_coded[1]);
         for (int block = 0; block < num_blocks; ++block) {
-            if (num_blocks == 4) {
+            if (split) {
                 encode_split(LOG2_TU, 1, false);
                 for (int plane = 0; plane < 2; ++plane) {
                     if (any_coded[plane]) {
@@ -531,15 +544,15 @@ private:
                     }
                 }
             }
-            const int16_t* residual = luma[best][block];
-            const bool luma_coded = std::any_of(residual, residual + 64, [](int16_t value) { return value != 0; });
-            coder_.encode(CBF_LUMA + (num_blocks == 1), luma_coded);
+            const int16_t* residual = luma[best] + block * tu * tu;
+            const bool luma_coded = std::any_of(residual, residual + tu * tu, [](int16_t value) { return value != 0; });
+            coder_.encode(CBF_LUMA + !split, luma_coded);
             if (luma_coded) {
-                encode_residual(coder_, residual, LOG2_TU, scan, false);
+                encode_residual(coder_, residual, log2_tu, scan, false);
             }
             for (int plane = 0; plane < 2; ++plane) {
                 if (coded[plane][block]) {
-                    encode_residual(coder_, chroma[plane][block], LOG2_TU - 1, scan, true);
+                    encode_residual(coder_, chroma[plane] + block * chroma_tu * chroma_tu, log2_tu - 1, scan, true);
                 }
             }
         }
@@ -628,9 +641,8 @@ py::bytes encode_iframe(const py::bytes& samples, int width, int height, int log
     if (width <= 0 || height <= 0 || width % unit || height % unit || view.size() != static_cast<size_t>(width) * height * 3 / 2) {
         throw py::value_error("The frame must be yuv420p of the coded size, a multiple of the minimum coding unit");
     }
-    if (log2_min_cu != LOG2_TU && (log2_min_cu != LOG2_TU + 1 || (log2_max_tu > LOG2_TU && tu_intra_depth < 1))) {
-        throw py::value_error("The I-frame writer needs coding units of 8x8, or of 16x16 that can be split into 8x8 transform blocks, but the SPS "
-                              "has a minimum of " + std::to_string(unit) + " and a transform hierarchy depth of " + std::to_string(tu_intra_depth));
+    if (log2_min_cu != LOG2_TU && log2_min_cu != LOG2_TU + 1) {
+        throw py::value_error("The I-frame writer needs coding units of 8x8 or 16x16, but the SPS has a minimum of " + std::to_string(unit));
     }
     std::string stream;
     {

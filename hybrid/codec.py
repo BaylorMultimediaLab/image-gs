@@ -19,9 +19,10 @@ Intra modes, i.e., how the HEVC encoder codes the render, from which the other f
   on the QP, not on the GoP length, the B-frames, or the frame rate, so a one-frame encode gives them.
 Both require that the decoder renders the bitstream exactly as the encoder did (tested between an A100 and an RTX 2050).
 
-x265 settings (those of the x265 anchors of the studies): preset medium, --tune psnr, constant QP, a key frame at the start of every GoP and
-nowhere else, no informational SEI. NVENC settings (those of the NVENC anchors): preset p4, -tune hq, constant QP, no B-frames, the same key
-frames, no SEI; the NVENC generation of the GPU sets the quality.
+x265 settings (those of the x265 anchors of the studies): preset medium (or a faster one: hybrid/encode.py --x265_preset), --tune psnr,
+constant QP, a key frame at the start of every GoP and nowhere else, no informational SEI. NVENC settings (those of the NVENC anchors): preset
+p4 (or another one: hybrid/encode.py --nvenc_preset), -tune hq, constant QP, no B-frames, the same key frames, no SEI; the NVENC generation of
+the GPU sets the quality.
 
 Padding: the HEVC encoders code whole blocks, so they extend the frames at the right and the bottom (480p: 854 to 856 or 864 columns). The SPS
 crops this from the output, but the P-frames can predict from it, so the decoder has to pad its I-frames alike: by repeating the last column and
@@ -53,6 +54,8 @@ GS_NAL = 48  # NAL unit type of the Image-GS bitstream
 IDR_SLICES = (19, 20)  # NAL unit types IDR_W_RADL, IDR_N_LP
 SPS, PPS = 33, 34  # NAL unit types of the parameter sets
 ENCODERS = ("x265", "nvenc")
+NVENC_PRESETS = tuple(f"p{speed}" for speed in range(1, 8))  # From the fastest to the slowest
+X265_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium")  # From the fastest to x265's default
 X265 = os.path.join(sys.prefix, "bin", "x265")  # The patched x265 (hybrid/build_x265.sh)
 INTRA = {"lossless": ["--lossless-idr"], "qp": []}  # x265 options of the intra modes
 # NVENC options of the intra modes (lossless: QP 0); ffmpeg sets the I-frame QP to QP * i_qfactor + i_qoffset and takes a factor of 0 as unset
@@ -164,27 +167,27 @@ def raw_input(width, height, fps):
             "-i", "-"]
 
 
-def x265_command(width, height, fps, qp, gop, structure, intra, out):
+def x265_command(width, height, fps, qp, gop, structure, intra, out, preset="medium"):
     """
     Command that encodes yuv420p frames from stdin with the patched x265 into the Annex B stream out ("-" for stdout).
     """
-    return [X265, "--input", "-", "--input-res", f"{width}x{height}", "--fps", f"{fps:g}", "--preset", "medium", "--tune", "psnr", "--qp",
+    return [X265, "--input", "-", "--input-res", f"{width}x{height}", "--fps", f"{fps:g}", "--preset", preset, "--tune", "psnr", "--qp",
             str(qp), "--keyint", str(gop), "--min-keyint", str(gop), "--no-scenecut", "--no-open-gop", "--repeat-headers", "--no-info",
             "--no-progress", "--log-level", "error", *STRUCTURES[structure], *INTRA[intra], "--output", out]
 
 
-def nvenc_command(width, height, fps, qp, gop, intra, out):
+def nvenc_command(width, height, fps, qp, gop, intra, out, preset="p4"):
     """
-    ffmpeg command that encodes yuv420p frames from stdin with NVENC into the Annex B stream out ("-" for stdout), without NVENC's picture
-    timing SEI (NAL unit type 39). Pads the frames to whole CTUs by repeating their last column and row, and lets the SPS crop that from the
+    ffmpeg command that encodes yuv420p frames from stdin with NVENC into the Annex B stream out ("-" for stdout, each picture right away),
+    without NVENC's picture timing SEI (NAL unit type 39). Pads the frames to whole CTUs by repeating their last column and row, and lets the SPS crop that from the
     output.
     """
     right, bottom = -width % NVENC_CTU, -height % NVENC_CTU
     padding = f"pad={width + right}:{height + bottom},fillborders=right={right}:bottom={bottom}:mode=smear"
     crop = f"hevc_metadata=crop_right={right}:crop_bottom={bottom}"
-    return [*raw_input(width, height, fps), "-vf", padding, "-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "constqp",
+    return [*raw_input(width, height, fps), "-vf", padding, "-c:v", "hevc_nvenc", "-preset", preset, "-tune", "hq", "-rc", "constqp",
             "-qp", str(qp), *NVENC_INTRA[intra], "-g", str(gop), "-bf", "0", "-no-scenecut", "1", "-strict_gop", "1",
-            "-bsf:v", f"{crop},filter_units=remove_types=39", "-f", "hevc", out]
+            "-bsf:v", f"{crop},filter_units=remove_types=39", "-flush_packets", "1", "-f", "hevc", out]
 
 
 def intra_slices(frame, width, height, qp):
