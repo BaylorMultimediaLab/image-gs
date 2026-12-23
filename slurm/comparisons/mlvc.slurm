@@ -11,16 +11,6 @@
 #SBATCH --time=08:00:00
 #SBATCH --signal=B:TERM@60
 
-# Encodes the UVG sequences of the hybrid coder's experiments with MLVC, in the image that slurm/setup.slurm builds from
-# slurm/comparisons/Containerfile. Runs MLVC's own test program with its own test configuration, in which only the test set, the quality indices,
-# and the intra period (the hybrid's GoP lengths: 30 frames for vod-20s, 60 for live-2s, 120 for live-4s) change. As in that configuration,
-# the frames are the encoder's reconstructions, which its decoder reproduces exactly; the program's decoder option fails beyond 64 frames per GoP.
-# One quality index at a time, because the times per frame are measured too; therefore a whole GPU. Jobs named igs wait for each other
-# (singleton), so that they never take both GPUs of the node. From the repository root:
-#   sbatch slurm/comparisons/mlvc.slurm [--res 480p,...] [--sequences Beauty,...] [--gops 30,60,120] [--q_indices 21,32,42,52,63] [--exp_name mlvc]
-# Inputs: media/uvg/gop/<res>/<sequence>_<N>f_step4.yuv. Results in results/<exp_name>/gop<GoP>/<res>/<sequence>/: metrics_UVG.json (bits per
-# frame from the bitstreams, times), q<q>.json (VMAF and PSNR per frame), mlvc.log. experiments/comparisons/collect.py compares them with the
-# hybrid. A rerun skips the completed sequences.
 set -eo pipefail
 
 res=480p,720p,1080p,2160p
